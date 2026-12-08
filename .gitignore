@@ -1,0 +1,7 @@
+# Build artifacts
+go/bin/
+*.test
+*.out
+
+# macOS / editor
+.DS_Store
