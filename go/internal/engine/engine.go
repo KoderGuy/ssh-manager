@@ -27,6 +27,7 @@ type Engine struct {
 	Layout   *paths.Layout
 	Coord    *writer.Coordinator
 	Verifier *OpenSSHVerifier
+	Guards   RuntimeGuards
 }
 
 // New creates an Engine wired to layout and coordinator.
@@ -35,6 +36,7 @@ func New(layout *paths.Layout, coord *writer.Coordinator) *Engine {
 		Layout:   layout,
 		Coord:    coord,
 		Verifier: DefaultVerifier(),
+		Guards:   DefaultRuntimeGuards{},
 	}
 }
 
@@ -525,8 +527,16 @@ func (e *Engine) Sync(ctx context.Context) (*SyncSummary, error) {
 }
 
 // Confirm promotes explicitly named pending_confirmation blocks (by full UUID or
-// unique short prefix) to active status. Bulk --all confirmation is intentionally disabled (CR-007).
-func (e *Engine) Confirm(ctx context.Context, ids []string, renderNow bool) ([]string, error) {
+// unique short prefix) to active status in LMDB and sets config.dirty_at in state.lmdb.
+//
+// CR-006 batching rules:
+// - While other pending_confirmation blocks remain, Confirm batches in LMDB without
+//   re-rendering ~/.ssh/config (caller may still run `render` manually anytime).
+// - Once 0 pending blocks remain (and renderIfClear is true), Confirm runs full organic
+//   cross-block validation + safety guards (load ceiling, agent/credential hooks) and
+//   auto-renders ~/.ssh/config if all guards pass.
+// - Bulk --all confirmation is intentionally disabled (CR-007).
+func (e *Engine) Confirm(ctx context.Context, ids []string, renderIfClear bool) (*ConfirmResult, error) {
 	if len(ids) == 0 {
 		return nil, errors.New("confirm requires at least one pending block UUID (or unique short prefix)")
 	}
@@ -554,15 +564,25 @@ func (e *Engine) Confirm(ctx context.Context, ids []string, renderNow bool) ([]s
 	blocks := make([]*sshconfig.Block, 0, len(st.Blocks))
 	var toPromote []*sshconfig.Block
 	var promotedIDs []string
+	var remainingPending int
+	hasCredChanges := false
+	var affectedCredIDs []string
 
 	for _, b := range st.Blocks {
 		cp := b.Clone()
 		if cp.Status == sshconfig.StatusPendingConfirmation && idSet[cp.ID] {
 			clearValidationError(cp)
 			cp.Status = sshconfig.StatusActive
+			if blockTouchesCredentials(cp) {
+				hasCredChanges = true
+				affectedCredIDs = append(affectedCredIDs, cp.ID)
+			}
 			toPromote = append(toPromote, cp)
 			promotedIDs = append(promotedIDs, cp.ID)
 			continue
+		}
+		if cp.Status == sshconfig.StatusPendingConfirmation {
+			remainingPending++
 		}
 		blocks = append(blocks, cp)
 	}
@@ -596,13 +616,64 @@ func (e *Engine) Confirm(ctx context.Context, ids []string, renderNow bool) ([]s
 		}
 	}
 
-	if renderNow {
-		if err := e.renderAndCommit(ctx, st, blocks, st.TrailingComments, nil, "confirm_and_render", fmt.Sprintf("confirmed %d blocks", len(promotedIDs))); err != nil {
-			return nil, err
+	// Preserve earliest dirty_at timestamp and merge credential-change tracking across batched confirms.
+	existingDirtyAt, _ := e.Coord.ReadState(statekv.KeyConfigDirtyAt)
+	dirtyAt := strings.TrimSpace(existingDirtyAt)
+	if dirtyAt == "" {
+		dirtyAt = e.guards().Now().Format(time.RFC3339Nano)
+	}
+	if prevCred, _ := e.Coord.ReadState(statekv.KeyConfigDirtyHasCredChanges); prevCred == "true" {
+		hasCredChanges = true
+	}
+	if prevAff, _ := e.Coord.ReadState(statekv.KeyConfigDirtyAffectedIDs); strings.TrimSpace(prevAff) != "" {
+		seen := make(map[string]bool)
+		for _, id := range affectedCredIDs {
+			seen[id] = true
 		}
-		return promotedIDs, nil
+		for _, id := range strings.Split(prevAff, ",") {
+			if id != "" && !seen[id] {
+				affectedCredIDs = append(affectedCredIDs, id)
+				seen[id] = true
+			}
+		}
 	}
 
+	res := &ConfirmResult{
+		ConfirmedIDs:     promotedIDs,
+		RemainingPending: remainingPending,
+		HasCredChanges:   hasCredChanges,
+	}
+
+	// Auto-render ONLY when 0 pending blocks remain AND caller allows render AND all safety guards pass.
+	if renderIfClear && remainingPending == 0 {
+		// Full organic cross-block validation across the entire merged config before rendering.
+		allIssues := sshconfig.ValidateBlocks(blocks, e.Layout.HomeDir, e.Layout.SSHDir)
+		var crossErrs []string
+		for _, iss := range allIssues {
+			if iss.Severity == "error" {
+				crossErrs = append(crossErrs, iss.Message)
+			}
+		}
+		if len(crossErrs) > 0 {
+			return nil, fmt.Errorf("cross-block validation failed after confirm: %s", strings.Join(crossErrs, "; "))
+		}
+
+		decision := e.evaluateAutoRenderGuards(st.AppConfig, remainingPending, hasCredChanges, affectedCredIDs)
+		if decision.Allowed {
+			if err := e.renderAndCommit(ctx, st, blocks, st.TrailingComments, nil, "confirm_and_render", fmt.Sprintf("confirmed %d blocks (0 pending remaining; auto-rendered)", len(promotedIDs))); err != nil {
+				return nil, err
+			}
+			res.Rendered = true
+			return res, nil
+		}
+		res.BlockedReason = decision.BlockedReason
+	} else if remainingPending > 0 {
+		res.BlockedReason = "pending_reviews_remaining"
+	}
+
+	// Persist batched confirmation in vault.lmdb and mark config.dirty_at in state.lmdb
+	// WITHOUT modifying ~/.ssh/config!
+	res.DirtyAt = dirtyAt
 	ops, err := buildPersistOps(st, blocks, st.TrailingComments, st.LastMain, st.LastPending, st.LastErrors, nil)
 	if err != nil {
 		return nil, err
@@ -610,12 +681,18 @@ func (e *Engine) Confirm(ctx context.Context, ids []string, renderNow bool) ([]s
 	ops = append(ops, writer.TxOp{
 		Type:        writer.OpAudit,
 		AuditAction: "confirm",
-		AuditDetail: fmt.Sprintf("confirmed %d blocks: %s", len(promotedIDs), strings.Join(promotedIDs, ", ")),
+		AuditDetail: fmt.Sprintf("confirmed %d blocks (remaining_pending=%d, dirty_at=%s): %s", len(promotedIDs), remainingPending, dirtyAt, strings.Join(promotedIDs, ", ")),
 	})
-	if err := e.Coord.Commit(ctx, writer.TxBatch{Ops: ops}); err != nil {
+	statePuts := map[string]string{
+		statekv.KeyConfigDirtyAt:             dirtyAt,
+		statekv.KeyConfigDirtyHasCredChanges: strconv.FormatBool(hasCredChanges),
+		statekv.KeyConfigDirtyAffectedIDs:    strings.Join(affectedCredIDs, ","),
+		statekv.KeyStagingPendingCount:       strconv.Itoa(remainingPending),
+	}
+	if err := e.Coord.Commit(ctx, writer.TxBatch{Ops: ops, StatePuts: statePuts}); err != nil {
 		return nil, err
 	}
-	return promotedIDs, nil
+	return res, nil
 }
 
 // Render reconciles any external edits first, validates with OpenSSH, creates a

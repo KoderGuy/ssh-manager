@@ -15,6 +15,7 @@ import (
 	"github.com/ssh-manager/ssh-manager/internal/ipckey"
 	"github.com/ssh-manager/ssh-manager/internal/paths"
 	"github.com/ssh-manager/ssh-manager/internal/sshconfig"
+	"github.com/ssh-manager/ssh-manager/internal/statekv"
 	"github.com/ssh-manager/ssh-manager/internal/store"
 	"github.com/ssh-manager/ssh-manager/internal/writer"
 )
@@ -253,12 +254,12 @@ Host broken-box
 
 	// 6. Confirm both pending blocks explicitly using short UUID prefixes -> both move into ~/.ssh/config,
 	//    conf.pending.d/ is emptied, and Include line is omitted!
-	confirmed, err := eng.Confirm(context.Background(), []string{idgen.ShortPrefix(pendingID), idgen.ShortPrefix(brokenID)}, true)
+	confRes, err := eng.Confirm(context.Background(), []string{idgen.ShortPrefix(pendingID), idgen.ShortPrefix(brokenID)}, true)
 	if err != nil {
 		t.Fatalf("Confirm by short prefix failed: %v", err)
 	}
-	if len(confirmed) != 2 {
-		t.Fatalf("expected 2 confirmed blocks, got %v", confirmed)
+	if len(confRes.ConfirmedIDs) != 2 || !confRes.Rendered {
+		t.Fatalf("expected 2 confirmed blocks & Rendered=true, got %+v", confRes)
 	}
 	finalMain, _ := os.ReadFile(layout.SSHConfig)
 	if !strings.Contains(string(finalMain), "Host vscode-box") || !strings.Contains(string(finalMain), "Host broken-box") {
@@ -297,5 +298,130 @@ Host broken-box
 	restoredMain, _ := os.ReadFile(layout.SSHConfig)
 	if string(restoredMain) != origMain {
 		t.Fatalf("restored ~/.ssh/config did not match original byte-for-byte:\ngot:\n%s\nwant:\n%s", restoredMain, origMain)
+	}
+}
+
+type fakeGuards struct {
+	loadPct   int
+	agentBusy bool
+	credBusy  bool
+	now       time.Time
+	loadCalls int
+}
+
+func (f *fakeGuards) LoadPct() (int, error) {
+	f.loadCalls++
+	return f.loadPct, nil
+}
+func (f *fakeGuards) AuthAgentActive() bool          { return f.agentBusy }
+func (f *fakeGuards) CredentialsInUse([]string) bool { return f.credBusy }
+func (f *fakeGuards) Now() time.Time                 { return f.now }
+
+func TestBatchedConfirmDirtyFlagSafetyGuardsAndDebounce(t *testing.T) {
+	eng, layout := setupTestEngine(t)
+	fg := &fakeGuards{
+		loadPct: 10,
+		now:     time.Date(2026, 12, 9, 10, 0, 0, 0, time.UTC),
+	}
+	eng.Guards = fg
+
+	orig := "Host base\n    HostName 10.0.0.1\n    User admin\n"
+	if err := os.WriteFile(layout.SSHConfig, []byte(orig), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := eng.Import(context.Background(), sshconfig.ConflictKeepFirst, nil, true); err != nil {
+		t.Fatalf("Import: %v", err)
+	}
+
+	// Add 2 valid external blocks -> Sync stages both in conf.pending.d/.
+	cur, _ := os.ReadFile(layout.SSHConfig)
+	ext := "\nHost app-a\n    HostName 10.1.0.1\n    IdentityFile ~/.ssh/id_a\n\nHost app-b\n    HostName 10.1.0.2\n"
+	if err := os.WriteFile(layout.SSHConfig, append(cur, []byte(ext)...), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	syncRes, err := eng.Sync(context.Background())
+	if err != nil || len(syncRes.NewPending) != 2 {
+		t.Fatalf("Sync expected 2 pending, got %+v err=%v", syncRes, err)
+	}
+	idA, idB := syncRes.NewPending[0], syncRes.NewPending[1]
+
+	// Record ~/.ssh/config mtime & SHA before confirming block 1 of 2.
+	beforeInfo, err := os.Stat(layout.SSHConfig)
+	if err != nil {
+		t.Fatal(err)
+	}
+	beforeRaw, _ := os.ReadFile(layout.SSHConfig)
+	beforeHash := sshconfig.ContentHash(string(beforeRaw))
+
+	// 1. Confirm 1 of 2 -> MUST batch in LMDB, set config.dirty_at, and NOT rewrite ~/.ssh/config!
+	res1, err := eng.Confirm(context.Background(), []string{idgen.ShortPrefix(idA)}, true)
+	if err != nil {
+		t.Fatalf("Confirm 1 of 2 failed: %v", err)
+	}
+	if res1.Rendered || res1.RemainingPending != 1 || res1.DirtyAt == "" || !res1.HasCredChanges {
+		t.Fatalf("expected batched dirty confirm (1 remaining, cred changes), got %+v", res1)
+	}
+	after1Info, _ := os.Stat(layout.SSHConfig)
+	after1Raw, _ := os.ReadFile(layout.SSHConfig)
+	if !after1Info.ModTime().Equal(beforeInfo.ModTime()) || sshconfig.ContentHash(string(after1Raw)) != beforeHash {
+		t.Fatalf("expected ~/.ssh/config untouched during batched confirm (1 of 2)")
+	}
+	if d, derr := eng.Coord.ReadState(statekv.KeyConfigDirtyAt); derr != nil || d != res1.DirtyAt {
+		t.Fatalf("expected config.dirty_at=%q in state.lmdb, got %q err=%v", res1.DirtyAt, d, derr)
+	}
+
+	// 2. Raise system load above 50% ceiling and confirm block 2 of 2 -> MUST block auto-render and keep dirty_at!
+	fg.loadPct = 85
+	res2, err := eng.Confirm(context.Background(), []string{idgen.ShortPrefix(idB)}, true)
+	if err != nil {
+		t.Fatalf("Confirm 2 of 2 under high load failed: %v", err)
+	}
+	if res2.Rendered || res2.RemainingPending != 0 || !strings.Contains(res2.BlockedReason, "system_load_exceeded") {
+		t.Fatalf("expected auto-render blocked by load ceiling, got %+v", res2)
+	}
+	after2Raw, _ := os.ReadFile(layout.SSHConfig)
+	if sshconfig.ContentHash(string(after2Raw)) != beforeHash {
+		t.Fatalf("expected ~/.ssh/config untouched when blocked by high load")
+	}
+
+	// 3. Startup check under high load records last_checked_at; immediate second check is debounced!
+	fg.loadCalls = 0
+	ds1, err := eng.CheckDirtyOnStartup(context.Background(), true)
+	if err != nil || !ds1.Dirty || ds1.Debounced || ds1.AutoRendered {
+		t.Fatalf("unexpected first startup check: %+v err=%v", ds1, err)
+	}
+	callsAfter1 := fg.loadCalls
+
+	fg.now = fg.now.Add(5 * time.Second) // inside 30s debounce window
+	ds2, err := eng.CheckDirtyOnStartup(context.Background(), true)
+	if err != nil || !ds2.Dirty || !ds2.Debounced {
+		t.Fatalf("expected debounced startup check within 30s, got %+v err=%v", ds2, err)
+	}
+	if fg.loadCalls != callsAfter1 {
+		t.Fatalf("debounced check must skip guard re-evaluation (loadCalls %d -> %d)", callsAfter1, fg.loadCalls)
+	}
+
+	// 4. Advance clock past 1h dirty_prompt_expiry while credentials are in use -> Expired=true & advisory message!
+	fg.now = fg.now.Add(2 * time.Hour)
+	fg.loadPct = 10
+	fg.credBusy = true
+	ds3, err := eng.CheckDirtyOnStartup(context.Background(), true)
+	if err != nil || !ds3.Dirty || !ds3.Expired || ds3.BlockedReason != "credentials_in_use" || ds3.Message == "" {
+		t.Fatalf("expected expired + credentials_in_use startup status, got %+v err=%v", ds3, err)
+	}
+
+	// 5. Clear credBusy and advance past debounce -> startup check auto-renders and clears config.dirty_at!
+	fg.credBusy = false
+	fg.now = fg.now.Add(1 * time.Minute)
+	ds4, err := eng.CheckDirtyOnStartup(context.Background(), true)
+	if err != nil || !ds4.AutoRendered || ds4.Dirty {
+		t.Fatalf("expected auto-render once guards clear, got %+v err=%v", ds4, err)
+	}
+	if _, derr := eng.Coord.ReadState(statekv.KeyConfigDirtyAt); derr == nil {
+		t.Fatalf("expected config.dirty_at cleared after auto-render")
+	}
+	finalMain, _ := os.ReadFile(layout.SSHConfig)
+	if !strings.Contains(string(finalMain), "Host app-a") || !strings.Contains(string(finalMain), "Host app-b") {
+		t.Fatalf("expected both confirmed blocks rendered into ~/.ssh/config:\n%s", finalMain)
 	}
 }

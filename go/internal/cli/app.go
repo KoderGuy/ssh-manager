@@ -556,16 +556,23 @@ func (a *App) cmdConfirm(ctx context.Context, req *dispatch.Request) *dispatch.R
 	if err != nil {
 		return dispatch.Fail("ENGINE_INIT_FAILED", err.Error(), nil)
 	}
-	renderNow := !req.BoolFlag("no-render")
-	promoted, err := eng.Confirm(ctx, req.Args, renderNow)
+	renderIfClear := !req.BoolFlag("no-render")
+	res, err := eng.Confirm(ctx, req.Args, renderIfClear)
 	if err != nil {
 		return dispatch.Fail("CONFIRM_FAILED", err.Error(), nil)
 	}
-	msg := fmt.Sprintf("Confirmed %d block(s): %s\n", len(promoted), strings.Join(promoted, ", "))
-	if renderNow {
-		msg += fmt.Sprintf("Promoted and rendered into %s\n", a.Layout.SSHConfig)
+	var sb strings.Builder
+	sb.WriteString(fmt.Sprintf("Confirmed %d block(s): %s\n", len(res.ConfirmedIDs), strings.Join(res.ConfirmedIDs, ", ")))
+	if res.Rendered {
+		sb.WriteString(fmt.Sprintf("0 pending reviews remaining — auto-rendered into %s\n", a.Layout.SSHConfig))
+	} else if res.RemainingPending > 0 {
+		sb.WriteString(fmt.Sprintf("Batched in LMDB (%d pending review(s) remain; dirty_at=%s). Run 'ssh-manager render' anytime or confirm remaining blocks to auto-render.\n",
+			res.RemainingPending, res.DirtyAt))
+	} else if res.BlockedReason != "" {
+		sb.WriteString(fmt.Sprintf("Confirmed in LMDB (dirty_at=%s), auto-render deferred (%s). Run 'ssh-manager render' when ready.\n",
+			res.DirtyAt, res.BlockedReason))
 	}
-	return dispatch.OK(map[string]any{"confirmed_ids": promoted, "rendered": renderNow}, msg)
+	return dispatch.OK(res, sb.String())
 }
 
 func (a *App) cmdRollback(ctx context.Context, req *dispatch.Request) *dispatch.Response {
@@ -693,6 +700,15 @@ func (a *App) cmdDoctor(ctx context.Context, req *dispatch.Request) *dispatch.Re
 				stats.Entries, stats.UsedBytes/1024, stats.MapSize/1024, stats.UtilizationPct))
 		}
 		_ = sdb.Close()
+	}
+
+	if dStatus, derr := eng.CheckDirtyOnStartup(ctx, false); derr == nil && dStatus != nil && dStatus.Dirty {
+		report["dirty_status"] = dStatus
+		if dStatus.Expired {
+			sb.WriteString(fmt.Sprintf("[WARN] %s\n", dStatus.Message))
+		} else {
+			sb.WriteString(fmt.Sprintf("[INFO] unrendered confirmed changes pending since %s (blocked=%s)\n", dStatus.DirtyAt, dStatus.BlockedReason))
+		}
 	}
 
 	report["healthy"] = healthy
