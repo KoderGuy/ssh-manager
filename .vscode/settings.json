@@ -1,0 +1,10 @@
+{
+  "go.toolsEnvVars": {
+    "CGO_CFLAGS": "-O2 -g"
+  },
+  "gopls": {
+    "build.env": {
+      "CGO_CFLAGS": "-O2 -g"
+    }
+  }
+}
