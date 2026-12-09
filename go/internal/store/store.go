@@ -18,6 +18,7 @@ import (
 	"github.com/ssh-manager/ssh-manager/internal/config"
 	"github.com/ssh-manager/ssh-manager/internal/idgen"
 	"github.com/ssh-manager/ssh-manager/internal/paths"
+	"github.com/ssh-manager/ssh-manager/internal/tags"
 )
 
 // Named LMDB sub-databases in Schema v2 vault.lmdb.
@@ -97,6 +98,18 @@ type AuditEntry struct {
 	Action    string         `json:"action"`
 	Detail    string         `json:"detail,omitempty"`
 	Meta      map[string]any `json:"meta,omitempty"`
+	Tags      tags.TagSet    `json:"tags,omitempty"`
+}
+
+// IdentityRecord is the Phase 2-ready schema for managed SSH identities stored in
+// vault.lmdb/identities (opaque UUIDv5 ID + wrapped key blob + uniform two-form TagSet).
+type IdentityRecord struct {
+	ID          string      `json:"id"`
+	Algorithm   string      `json:"algorithm,omitempty"`
+	Fingerprint string      `json:"fingerprint,omitempty"`
+	CreatedAt   string      `json:"created_at,omitempty"`
+	WrappedBlob []byte      `json:"wrapped_blob,omitempty"`
+	Tags        tags.TagSet `json:"tags,omitempty"`
 }
 
 // Store wraps a Schema v2 vault.lmdb environment with named sub-DBs, seeded UUIDv5

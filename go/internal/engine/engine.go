@@ -384,7 +384,7 @@ func (e *Engine) Sync(ctx context.Context) (*SyncSummary, error) {
 		candidate := parsedDoc.Blocks[0]
 		candidate.ID = existing.ID
 		candidate.SourceFile = existing.SourceFile
-		candidate.Tags = append([]string(nil), existing.Tags...)
+		candidate.Tags = existing.Tags.Clone()
 
 		if candidate.CanonicalSignature() == existing.CanonicalSignature() && wasCommented {
 			continue
@@ -453,7 +453,7 @@ func (e *Engine) Sync(ctx context.Context) (*SyncSummary, error) {
 		candidate := parsedDoc.Blocks[0]
 		candidate.ID = existing.ID
 		candidate.SourceFile = existing.SourceFile
-		candidate.Tags = append([]string(nil), existing.Tags...)
+		candidate.Tags = existing.Tags.Clone()
 		if candidate.CanonicalSignature() == existing.CanonicalSignature() {
 			continue
 		}

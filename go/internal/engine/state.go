@@ -11,6 +11,7 @@ import (
 	"github.com/ssh-manager/ssh-manager/internal/config"
 	"github.com/ssh-manager/ssh-manager/internal/sshconfig"
 	"github.com/ssh-manager/ssh-manager/internal/store"
+	"github.com/ssh-manager/ssh-manager/internal/tags"
 	"github.com/ssh-manager/ssh-manager/internal/writer"
 )
 
@@ -28,10 +29,11 @@ var (
 
 // Snapshot records the canonical last-rendered content and SHA-256 of a managed file.
 type Snapshot struct {
-	Path       string `json:"path"`
-	SHA256     string `json:"sha256"`
-	Content    string `json:"content"`
-	RenderedAt string `json:"rendered_at"`
+	Path       string      `json:"path"`
+	SHA256     string      `json:"sha256"`
+	Content    string      `json:"content"`
+	RenderedAt string      `json:"rendered_at"`
+	Tags       tags.TagSet `json:"tags,omitempty"`
 }
 
 // InitialBaseline stores the immutable first-import copies of ~/.ssh/config and
@@ -39,6 +41,7 @@ type Snapshot struct {
 type InitialBaseline struct {
 	CapturedAt string                   `json:"captured_at"`
 	Files      []sshconfig.CapturedFile `json:"files"`
+	Tags       tags.TagSet              `json:"tags,omitempty"`
 }
 
 // HostBinding summarizes a managed block's connection & credential relationships
@@ -57,7 +60,7 @@ type HostBinding struct {
 	SourceFile    string                `json:"source_file,omitempty"`
 	Status        sshconfig.BlockStatus `json:"status"`
 	ErrorMessage  string                `json:"error_message,omitempty"`
-	Tags          []string              `json:"tags,omitempty"`
+	Tags          tags.TagSet           `json:"tags,omitempty"`
 }
 
 // StoredState is the in-memory view loaded from LMDB via MDB_RDONLY.
@@ -303,7 +306,7 @@ func extractHostBinding(b *sshconfig.Block) HostBinding {
 		SourceFile:    b.SourceFile,
 		Status:        b.Status,
 		ErrorMessage:  b.ErrorMessage,
-		Tags:          append([]string(nil), b.Tags...),
+		Tags:          b.Tags.Normalize(),
 	}
 	hb.HostName, _ = b.FirstValue("hostname")
 	hb.User, _ = b.FirstValue("user")

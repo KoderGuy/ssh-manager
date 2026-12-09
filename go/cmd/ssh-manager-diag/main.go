@@ -184,7 +184,19 @@ func runDB(layout *paths.Layout, argv []string) int {
 				ent := dbEntry{Key: displayKey, Bytes: len(kv.Value)}
 				if !*keysOnly && (selected != "" || *showAll) {
 					if name == store.DBIdentities {
-						ent.Value = "<redacted identity record>"
+						var idRec store.IdentityRecord
+						if json.Unmarshal(kv.Value, &idRec) == nil {
+							ent.Value = map[string]any{
+								"id":           idRec.ID,
+								"algorithm":    idRec.Algorithm,
+								"fingerprint":  idRec.Fingerprint,
+								"created_at":   idRec.CreatedAt,
+								"wrapped_blob": "<redacted>",
+								"tags":         idRec.Tags,
+							}
+						} else {
+							ent.Value = "<redacted identity record>"
+						}
 					} else {
 						var parsed any
 						if json.Unmarshal(kv.Value, &parsed) == nil {
@@ -358,6 +370,9 @@ func runSnapshots(layout *paths.Layout, argv []string) int {
 		fmt.Println("  (none)")
 	} else {
 		fmt.Printf("  CapturedAt: %s (%d file(s))\n", initial.CapturedAt, len(initial.Files))
+		if ts := initial.Tags.FormatSummary(); ts != "" {
+			fmt.Printf("  Tags:       %s\n", ts)
+		}
 		for _, f := range initial.Files {
 			fmt.Printf("  - rel=%-45s bytes=%-6d sha256=%s... orig=%s\n", f.RelativePath, len(f.Content), shortHash(f.SHA256), f.Path)
 			if *full {
@@ -371,6 +386,9 @@ func runSnapshots(layout *paths.Layout, argv []string) int {
 		fmt.Println("  main: (none)")
 	} else {
 		fmt.Printf("  main: path=%s bytes=%d sha256=%s... rendered_at=%s\n", mainS.Path, len(mainS.Content), shortHash(mainS.SHA256), mainS.RenderedAt)
+		if ts := mainS.Tags.FormatSummary(); ts != "" {
+			fmt.Printf("        tags: %s\n", ts)
+		}
 		if *full && mainS.Content != "" {
 			fmt.Printf("    --- content ---\n%s\n    ---------------\n", mainS.Content)
 		}
@@ -480,7 +498,11 @@ func runAudit(layout *paths.Layout, argv []string) int {
 		return 0
 	}
 	for _, e := range entries {
-		fmt.Printf("%s  %-22s  %s\n", e.Timestamp, e.Action, e.Detail)
+		tagSuffix := ""
+		if ts := e.Tags.FormatSummary(); ts != "" {
+			tagSuffix = "  [" + ts + "]"
+		}
+		fmt.Printf("%s  %-22s  %s%s\n", e.Timestamp, e.Action, e.Detail, tagSuffix)
 	}
 	return 0
 }

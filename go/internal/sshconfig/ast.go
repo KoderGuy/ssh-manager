@@ -5,6 +5,8 @@ import (
 	"encoding/hex"
 	"fmt"
 	"strings"
+
+	"github.com/ssh-manager/ssh-manager/internal/tags"
 )
 
 // BlockKind identifies the structural type of an OpenSSH configuration block.
@@ -57,7 +59,7 @@ type Block struct {
 	ErrorMessage    string      `json:"error_message,omitempty"`
 	OpenSSHOutput   string      `json:"openssh_output,omitempty"`
 	Suggestion      string      `json:"suggestion,omitempty"`
-	Tags            []string    `json:"tags,omitempty"`
+	Tags            tags.TagSet `json:"tags,omitempty"`
 }
 
 // Document is the lossless AST of a single parsed OpenSSH config file.
@@ -131,9 +133,7 @@ func (b *Block) Clone() *Block {
 	if b.LeadingComments != nil {
 		cp.LeadingComments = append([]string(nil), b.LeadingComments...)
 	}
-	if b.Tags != nil {
-		cp.Tags = append([]string(nil), b.Tags...)
-	}
+	cp.Tags = b.Tags.Clone()
 	if b.Directives != nil {
 		cp.Directives = make([]Directive, len(b.Directives))
 		for i, d := range b.Directives {

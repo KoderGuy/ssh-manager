@@ -17,6 +17,7 @@ import (
 	"github.com/ssh-manager/ssh-manager/internal/sshconfig"
 	"github.com/ssh-manager/ssh-manager/internal/statekv"
 	"github.com/ssh-manager/ssh-manager/internal/store"
+	"github.com/ssh-manager/ssh-manager/internal/tags"
 	"github.com/ssh-manager/ssh-manager/internal/writer"
 )
 
@@ -90,7 +91,9 @@ func setupTestEngine(t *testing.T) (*Engine, *paths.Layout) {
 		_, _ = coord.ResetWriter(context.Background(), true)
 	})
 
-	return New(layout, coord), layout
+	eng := New(layout, coord)
+	eng.Guards = &fakeGuards{loadPct: 10, now: time.Now().UTC()}
+	return eng, layout
 }
 
 func TestFullLifecycleImportSyncQuarantineFixConfirmRollback(t *testing.T) {
@@ -423,5 +426,58 @@ func TestBatchedConfirmDirtyFlagSafetyGuardsAndDebounce(t *testing.T) {
 	finalMain, _ := os.ReadFile(layout.SSHConfig)
 	if !strings.Contains(string(finalMain), "Host app-a") || !strings.Contains(string(finalMain), "Host app-b") {
 		t.Fatalf("expected both confirmed blocks rendered into ~/.ssh/config:\n%s", finalMain)
+	}
+}
+
+func TestUniformTagSetAcrossAllDomainSubDBsAndZeroConfigLeakage(t *testing.T) {
+	sample := tags.TagSet{
+		Keywords:  []string{"#prod", "#1password"},
+		Hierarchy: []string{"business", "acme", "linode"},
+	}.Normalize()
+
+	// Verify all 5 durable domain record schemas embed the identical two-form TagSet.
+	blk := &sshconfig.Block{
+		ID:       "7f3a9c12-1111-5000-8000-000000000001",
+		Kind:     sshconfig.BlockHost,
+		Patterns: []string{"web-01"},
+		Directives: []sshconfig.Directive{
+			{Keyword: "HostName", CanonicalKey: "hostname", RawValue: "10.0.0.10", RawLine: "    HostName 10.0.0.10"},
+		},
+		Status: sshconfig.StatusActive,
+		Tags:   sample,
+	}
+	hb := extractHostBinding(blk)
+	snap := Snapshot{Path: "/tmp/config", SHA256: "abc", Content: "Host web-01", RenderedAt: "2026-12-09T00:00:00Z", Tags: sample}
+	base := InitialBaseline{CapturedAt: "2026-12-09T00:00:00Z", Tags: sample}
+	ident := store.IdentityRecord{ID: "7f3a9c12-2222-5000-8000-000000000002", Algorithm: "ssh-ed25519", Tags: sample}
+	audit := store.AuditEntry{ID: "01941234-0000-7000-8000-000000000003", Timestamp: "2026-12-09T00:00:00Z", Action: "test", Tags: sample}
+
+	for name, ts := range map[string]tags.TagSet{
+		"config_nodes":     blk.Tags,
+		"host_bindings":    hb.Tags,
+		"config_snapshots": snap.Tags,
+		"initial_baseline": base.Tags,
+		"identities":       ident.Tags,
+		"audit_log":        audit.Tags,
+	} {
+		if ts.FormatSummary() != "path=business/acme/linode kw=#1password,#prod" {
+			t.Fatalf("%s TagSet mismatch: got %q", name, ts.FormatSummary())
+		}
+	}
+
+	// Verify zero tag strings ever leak into rendered ~/.ssh/config.
+	rendered := RenderMainConfig([]*sshconfig.Block{blk}, nil, "")
+	if strings.Contains(rendered, "#prod") || strings.Contains(rendered, "#1password") || strings.Contains(rendered, "client-acme") || strings.Contains(rendered, "business") {
+		t.Fatalf("tags must NEVER render into ~/.ssh/config:\n%s", rendered)
+	}
+}
+
+func TestRealSystemLoadPctReadable(t *testing.T) {
+	pct, err := (DefaultRuntimeGuards{}).LoadPct()
+	if err != nil {
+		t.Fatalf("DefaultRuntimeGuards.LoadPct failed: %v", err)
+	}
+	if pct < 0 {
+		t.Fatalf("expected non-negative load pct, got %d", pct)
 	}
 }
