@@ -14,6 +14,8 @@ import (
 	"github.com/ssh-manager/ssh-manager/internal/codec"
 	"github.com/ssh-manager/ssh-manager/internal/ipckey"
 	"github.com/ssh-manager/ssh-manager/internal/paths"
+	"github.com/ssh-manager/ssh-manager/internal/store"
+	"github.com/ssh-manager/ssh-manager/internal/ui"
 	"github.com/ssh-manager/ssh-manager/internal/version"
 	"github.com/ssh-manager/ssh-manager/internal/writer"
 )
@@ -67,9 +69,23 @@ func run(argv []string) int {
 		return resp.ExitCode
 	}
 
+	cfgColorMode := "auto"
+	if st, serr := store.Open(layout.LMDBDir, store.Options{ReadOnly: true, Codec: codec.PassthroughCodec{}}); serr == nil {
+		if cfg, cerr := st.LoadAppConfig(); cerr == nil && cfg != nil {
+			cfgColorMode = cfg.UI.ColorMode
+		}
+		_ = st.Close()
+	}
+	colorFlag := req.StringFlag("color", "")
+	colorEnabled := ui.ResolveColorEnabled(colorFlag, cfgColorMode, os.Stdout, false)
+
 	if !resp.OK {
 		if resp.Error != nil {
-			fmt.Fprintf(os.Stderr, "error [%s]: %s\n", resp.Error.Code, resp.Error.Message)
+			errLine := fmt.Sprintf("error [%s]: %s\n", resp.Error.Code, resp.Error.Message)
+			if ui.ResolveColorEnabled(colorFlag, cfgColorMode, os.Stderr, false) {
+				errLine = ui.StyleOutput("[error] "+errLine, true)
+			}
+			fmt.Fprint(os.Stderr, errLine)
 		} else {
 			fmt.Fprintln(os.Stderr, "error: command failed")
 		}
@@ -80,7 +96,7 @@ func run(argv []string) int {
 	}
 
 	if resp.Text != "" {
-		fmt.Fprint(os.Stdout, resp.Text)
+		fmt.Fprint(os.Stdout, ui.StyleOutput(resp.Text, colorEnabled))
 	}
 	return 0
 }

@@ -210,7 +210,7 @@ func (a *App) cmdHelp(_ context.Context, _ *dispatch.Request) *dispatch.Response
 		})
 	}
 	sb.WriteString("  stdio        Run newline-delimited JSON dispatcher on stdin/stdout (Electron GUI mode)\n")
-	sb.WriteString("\nGlobal flags:\n  --json       Output structured JSON\n  --help, -h   Show help\n")
+	sb.WriteString("\nGlobal flags:\n  --color=auto|always|never  Semantic ANSI color mode (honors NO_COLOR; off for --json/pipes)\n  --json                     Output structured JSON\n  --version, -v              Show SemVer + build number\n  --help, -h                 Show help\n")
 	return dispatch.OK(map[string]any{"commands": list}, sb.String())
 }
 

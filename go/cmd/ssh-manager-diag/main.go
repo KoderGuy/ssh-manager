@@ -16,6 +16,7 @@ import (
 	"github.com/ssh-manager/ssh-manager/internal/paths"
 	"github.com/ssh-manager/ssh-manager/internal/statekv"
 	"github.com/ssh-manager/ssh-manager/internal/store"
+	"github.com/ssh-manager/ssh-manager/internal/ui"
 	"github.com/ssh-manager/ssh-manager/internal/version"
 	"github.com/ssh-manager/ssh-manager/internal/writer"
 )
@@ -31,15 +32,15 @@ Usage:
   ssh-manager-diag <subcommand> [flags]
 
 Subcommands:
-  db [subdb] [--all] [--keys-only] [--full] [--json]
+  db [subdb] [--all] [--keys-only] [--full] [--json] [--color=auto|always|never]
       Show vault.lmdb sub-DB counts/sizes/capacity and inspect records (read-only; redacts identities)
-  state [--json]
+  state [--json] [--color=auto|always|never]
       Inspect flat key-value runtime state entries and sizing in state.lmdb (read-only)
-  snapshots [--full] [--json]
+  snapshots [--full] [--json] [--color=auto|always|never]
       Summarize initial_import baseline files and last rendered config snapshots
-  writer [--json]
+  writer [--json] [--color=auto|always|never]
       Inspect writer.lock and state.lmdb writer.* ownership state
-  audit [--json]
+  audit [--json] [--color=auto|always|never]
       Print the chronological LMDB audit_log entries
   version [--json]
       Show ssh-manager-diag SemVer and build number
@@ -47,6 +48,24 @@ Subcommands:
 }
 
 func run(argv []string) int {
+	// Extract global --color flag anywhere in argv so subcommand FlagSets stay simple.
+	colorFlag := ""
+	var cleanArgv []string
+	for i := 0; i < len(argv); i++ {
+		a := argv[i]
+		if strings.HasPrefix(a, "--color=") {
+			colorFlag = strings.TrimPrefix(a, "--color=")
+			continue
+		}
+		if a == "--color" && i+1 < len(argv) {
+			colorFlag = argv[i+1]
+			i++
+			continue
+		}
+		cleanArgv = append(cleanArgv, a)
+	}
+	argv = cleanArgv
+
 	if len(argv) == 0 || argv[0] == "-h" || argv[0] == "--help" || argv[0] == "help" {
 		usage()
 		return 0
@@ -68,6 +87,8 @@ func run(argv []string) int {
 		return 1
 	}
 
+	diagColorEnabled = ui.ResolveColorEnabled(colorFlag, "auto", os.Stdout, false)
+
 	sub := argv[0]
 	rest := argv[1:]
 	switch sub {
@@ -86,6 +107,12 @@ func run(argv []string) int {
 		usage()
 		return 2
 	}
+}
+
+var diagColorEnabled bool
+
+func diagPrint(s string) {
+	fmt.Print(ui.StyleOutput(s, diagColorEnabled))
 }
 
 func openReadOnly(layout *paths.Layout) (*store.Store, error) {
@@ -225,35 +252,38 @@ func runDB(layout *paths.Layout, argv []string) int {
 		return 0
 	}
 
-	fmt.Printf("LMDB Store: %s (Schema v%d, MDB_RDONLY)\n", layout.LMDBDir, store.SchemaVersion)
-	fmt.Printf("Capacity:   used=%d KiB / mapsize=%d KiB (%.1f%%), on_disk=%d KiB\n\n",
-		envStats.UsedBytes/1024, envStats.MapSize/1024, envStats.UtilizationPct, envStats.OnDiskBytes/1024)
-	fmt.Printf("%-20s %8s %10s\n", "SUB-DB", "KEYS", "BYTES")
-	fmt.Println(strings.Repeat("-", 42))
+	var sb strings.Builder
+	sb.WriteString(fmt.Sprintf("=== LMDB Store: %s (Schema v%d, MDB_RDONLY) ===\n", layout.LMDBDir, store.SchemaVersion))
+	sb.WriteString(fmt.Sprintf("Capacity:   used=%d KiB / mapsize=%d KiB (%.1f%%), on_disk=%d KiB\n\n",
+		envStats.UsedBytes/1024, envStats.MapSize/1024, envStats.UtilizationPct, envStats.OnDiskBytes/1024))
+	sb.WriteString(fmt.Sprintf("%-20s %8s %10s\n", "SUB-DB", "KEYS", "BYTES"))
+	sb.WriteString(strings.Repeat("-", 42) + "\n")
 	for _, sec := range sections {
-		fmt.Printf("%-20s %8d %10d\n", sec.Name, sec.Count, sec.TotalBytes)
+		sb.WriteString(fmt.Sprintf("%-20s %8d %10d\n", sec.Name, sec.Count, sec.TotalBytes))
 	}
 
 	if selected == "" && !*showAll {
-		fmt.Println("\nInspect a specific sub-DB:")
+		sb.WriteString("\nInspect a specific sub-DB:\n")
 		for _, name := range store.AllSubDBs {
-			fmt.Printf("  ssh-manager-diag db %s\n", name)
+			sb.WriteString(fmt.Sprintf("  ssh-manager-diag db %s\n", name))
 		}
-		fmt.Println("  ssh-manager-diag db --all [--keys-only] [--full] [--json]")
+		sb.WriteString("  ssh-manager-diag db --all [--keys-only] [--full] [--json]\n")
+		diagPrint(sb.String())
 		return 0
 	}
 
 	for _, sec := range sections {
-		fmt.Printf("\n=== %s (%d keys, %d bytes) ===\n", sec.Name, sec.Count, sec.TotalBytes)
+		sb.WriteString(fmt.Sprintf("\n=== %s (%d keys, %d bytes) ===\n", sec.Name, sec.Count, sec.TotalBytes))
 		for _, ent := range sec.Entries {
 			if *keysOnly {
-				fmt.Printf("  %s (%d bytes)\n", ent.Key, ent.Bytes)
+				sb.WriteString(fmt.Sprintf("  %s (%d bytes)\n", ent.Key, ent.Bytes))
 				continue
 			}
-			fmt.Printf("\n[%s] (%d bytes)\n", ent.Key, ent.Bytes)
-			fmt.Print(prettyValue(ent.Value, *full))
+			sb.WriteString(fmt.Sprintf("\n[%s] (%d bytes)\n", ent.Key, ent.Bytes))
+			sb.WriteString(prettyValue(ent.Value, *full))
 		}
 	}
+	diagPrint(sb.String())
 	return 0
 }
 
@@ -289,22 +319,25 @@ func runState(layout *paths.Layout, argv []string) int {
 		return 0
 	}
 
-	fmt.Printf("State LMDB: %s (flat KV, MDB_RDONLY)\n", layout.StateLMDBDir)
-	fmt.Printf("Capacity:   used=%d KiB / mapsize=%d KiB (%.1f%%), on_disk=%d KiB\n\n",
-		stats.UsedBytes/1024, stats.MapSize/1024, stats.UtilizationPct, stats.OnDiskBytes/1024)
+	var sb strings.Builder
+	sb.WriteString(fmt.Sprintf("=== State LMDB: %s (flat KV, MDB_RDONLY) ===\n", layout.StateLMDBDir))
+	sb.WriteString(fmt.Sprintf("Capacity:   used=%d KiB / mapsize=%d KiB (%.1f%%), on_disk=%d KiB\n\n",
+		stats.UsedBytes/1024, stats.MapSize/1024, stats.UtilizationPct, stats.OnDiskBytes/1024))
 	if len(entries) == 0 {
-		fmt.Println("  (empty)")
+		sb.WriteString("  (empty)\n")
+		diagPrint(sb.String())
 		return 0
 	}
-	fmt.Printf("%-32s %s\n", "KEY", "VALUE")
-	fmt.Println(strings.Repeat("-", 72))
+	sb.WriteString(fmt.Sprintf("%-32s %s\n", "KEY", "VALUE"))
+	sb.WriteString(strings.Repeat("-", 72) + "\n")
 	for _, e := range entries {
 		val := e.Value
 		if strings.HasSuffix(e.Key, "_b64") && len(val) > 40 {
 			val = val[:40] + "... (redacted/truncated)"
 		}
-		fmt.Printf("%-32s %s\n", e.Key, val)
+		sb.WriteString(fmt.Sprintf("%-32s %s\n", e.Key, val))
 	}
+	diagPrint(sb.String())
 	return 0
 }
 

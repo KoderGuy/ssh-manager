@@ -19,9 +19,11 @@ This document captures the agreed architecture, security model, and four-phase i
 
 - **Targets:** macOS Apple Silicon (`darwin/arm64`) first, followed by Linux (`linux/arm64`, `linux/amd64`).
 - **Workspace layout:**
-  - `go/` — Single Go binary (`ssh-manager`) containing CLI, stdio dispatcher, LMDB store, ephemeral writer, config engine, crypto/seals, and custom `ssh-agent`.
+  - `go/` — Single Go binary (`ssh-manager`) + standalone read-only diagnostic binary (`ssh-manager-diag`).
+  - `tools/semver/` — Reusable, platform-agnostic POSIX Makefile SemVer + auto-build-number manager (`vMAJOR.MINOR.PATCH+BUILD`).
+  - `sandbox/` — Disposable macOS 27 (APFS RAM disk) and Debian 13 (OverlayFS) Lima test-run sandboxes.
   - `gui/` — Single-process TypeScript Electron UI (Milestone / Phase 4).
-  - `doc/` — Vision and architecture specifications.
+  - `doc/` — Vision, architecture, and change request specifications.
 
 ---
 
@@ -79,26 +81,32 @@ This document captures the agreed architecture, security model, and four-phase i
 
 ### 4.1 Per-User Paths & Permissions
 - **Vault directory:** `~/.ssh/ssh-manager/` (`0700`, verified owner == `os.Getuid()`, not a symlink)
-  - `vault.lmdb/` (`data.mdb` + `lock.mdb`, `0600`)
+  - `vault.lmdb/` (`data.mdb` + `lock.mdb`, `0600` — Schema v2 durable store, 3× initial size estimate, online `SetMapSize` growth, `MDB_CP_COMPACT`)
+  - `state.lmdb/` (`data.mdb` + `lock.mdb`, `0600` — dedicated flat key-value high-churn runtime state DB; wipe/rebuild-safe without touching `vault.lmdb`)
+  - `conf.pending.d/` (`0700` — per-block `<uuid>.conf` for valid `pending_confirmation` blocks, included via `Include .../conf.pending.d/*.conf` when non-empty)
+  - `conf.errors.d/` (`0700` — per-block `<uuid>.conf` for quarantined blocks, **never** included in `~/.ssh/config`, fully commented out with structured debug headers)
   - `ssh-manager.keychain-db` (`0600` on macOS — dedicated isolated keychain)
   - `run/writer.lock` (`0600` — OS `flock` anchor)
-  - `backups/` (`0700` — timestamped backups of `~/.ssh/config` prior to renders, plus `backups/initial/` immutable first-import baseline)
+  - `backups/` (`0700` — timestamped backups pruned per `domain/audit.backup_max_count`, plus `backups/initial/` immutable first-import baseline that is never pruned)
   - `s/` (`0700` — Phase 3 opaque `ssh-agent` sockets)
 - **Ephemeral writer socket directory (verified `0700`, owned by user, non-symlink):**
   - macOS: `$TMPDIR/sm-<uid>/` (falling back to `~/.ssh/ssh-manager/r/` if path length would approach the 104-byte `sun_path` limit).
   - Linux: `$XDG_RUNTIME_DIR/sm/` (RAM-backed `tmpfs`, auto-wiped on reboot), falling back to `~/.ssh/ssh-manager/r/`.
   - Socket file: `<uuid>.sock`, created atomically under `umask(0177)` (`0600`).
 
-### 4.2 LMDB Named Databases (Sub-DBs)
-| Sub-DB | Contents |
+### 4.2 LMDB Named Databases (Schema v2 `vault.lmdb` + Separate `state.lmdb`)
+| Sub-DB / DB | Contents |
 | :--- | :--- |
-| `_meta` | Schema version, seal metadata, `writer` state record |
-| `config_nodes` | Ordered AST nodes (`Host`, `Match`, `Include`, global directives, comments/annotations, source provenance, state: `active` / `pending_confirmation` / `quarantined`) |
-| `config_snapshots` | Canonical last-rendered content + SHA-256 hash of `~/.ssh/config` and `~/.ssh/ssh-manager-review.conf`, plus an immutable `initial_import` snapshot of every original config file (`~/.ssh/config` and all recursively included files) captured on first import |
-| `identities` | Imported/generated key metadata, public keys, encrypted private key blobs (Phase 2+), non-exportable policy, algorithm/strength metadata, deduplication fingerprint index |
-| `host_bindings` | Mapping of host entries to `IdentityFile` (Phase 1), `IdentityAgent` auth sockets, `ForwardAgent` allowlists, external agents |
-| `tags` | User tags attached to hosts, identities, or groups |
-| `audit_log` | Append-only local audit trail of imports, renders, key migrations, and writer recovery events |
+| `state.lmdb` *(separate DB)* | Flat scalar key-value runtime state (`writer.*`, `config.dirty_*`, `staging.*`, `storage.*`); high-churn, wipe/rebuild-safe |
+| `_meta` | `schema_version` (`2`), `vault_root_uuid`, per-sub-DB `seed/<subdb>` UUIDv5 namespaces, Phase 2 seal metadata |
+| `tool_config` | Durable logical-domain app configuration (`domain/storage`, `domain/render`, `domain/audit`, `domain/validation`, `domain/ui`, `domain/tags`) updated via `ssh-manager config` |
+| `config_nodes` | Ordered AST nodes keyed by permanent seeded UUIDv5 (`retired/<uuid>` guards prevent recycling), source provenance, status, and uniform `TagSet` |
+| `config_snapshots` | Canonical last-rendered snapshots (`last_rendered_main`, `last_rendered_pending`, `last_rendered_errors`) plus immutable `initial_import` baseline |
+| `identities` | Imported/generated key metadata, public keys, encrypted/wrapped private key blobs (Phase 2+), non-exportable policy, uniform `TagSet` |
+| `host_bindings` | Mapping of host entries to `IdentityFile`, `IdentityAgent`, `ForwardAgent`, `ProxyJump`, and uniform `TagSet` |
+| `tags` | Reserved for future reverse-index lookups (`kw/...`, `path/...`) with Schema v2 namespace seed |
+| `graph_skeleton` | Reserved cross-domain UUID graph index (`32B <src_uuid><dst_uuid>` directed-edge keys + optional lightweight metadata; usage defined in Phase 2+) |
+| `audit_log` | Chronological UUIDv7-keyed local audit trail with configurable FIFO retention (`max_entries`, `max_age`, `max_bytes`) |
 
 ### 4.3 Read Path & Phase 2 Encryption Seam
 - **Phase 1:** Any read-only command (`list`, `inspect`, `graph`, `diff`) opens LMDB with `MDB_RDONLY` and reads directly via a `StoreClient` + `RecordCodec(subDB, key)` interface (plaintext pass-through in Phase 1).
