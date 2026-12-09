@@ -14,6 +14,10 @@ Tracked during hands-on walkthroughs without interrupting evaluation. Items here
 | **CR-008** | Staging / Quarantine Layout | Phase 1.1 | Captured | Replace single `ssh-manager-review.conf` with per-block files in `~/.ssh/ssh-manager/conf.pending.d/` (included by `~/.ssh/config`) and `~/.ssh/ssh-manager/conf.errors.d/` (never included; fully commented out with debug-log-style diagnostic comments); enforce strict LMDB-only invariant for all tool config & state-machine metadata |
 | **CR-009** | Object IDs / Schema | Phase 1.1 & Phase 2–3 | Captured | Per-DB seed UUID namespaces generated at `init`; **UUIDv5** (default) for non-temporal objects, **UUIDv7** strictly for temporally-ordered data (`audit_log`, snapshots); opaque UUID-only references everywhere (zero hints for keys/identities/files); permanent, never-recycled IDs |
 | **CR-010** | LMDB Storage Isolation | Phase 1.1 | Captured | Separate high-churn runtime state (`writer`, `config_dirty_at`, `last_checked_at`) from durable tool configuration (`tool_config`, `schema_version`, seal envelopes) so frequent state mutations cannot risk corrupting durable config data |
+| **CR-011** | Diagnostics / `known_hosts` | Phase 1.1 (Nice-to-have) | Captured | When an invalid `Port` error is detected, scan `~/.ssh/known_hosts` (bottom-to-top) for matching `[host]:port` / `host` entries and emit a `# SUGGESTION:` with the most recent known port in error diagnostics and `conf.errors.d/<uuid>.conf` |
+| **CR-012** | Audit Log / Storage Retention | Phase 1.1 | Captured | Configurable retention caps for `audit_log` (`audit_max_entries`, `audit_max_age`, `audit_max_bytes`) with FIFO pruning of oldest UUIDv7 keys during writes so LMDB can never grow unbounded (plus optional timestamped backup retention while never pruning `backups/initial/`) |
+| **CR-013** | Graph Skeleton DB / Cascading GC | Phase 2–4 (Explore Later) | Captured | Dedicated UUID-only `graph_skeleton` DB with uniform directed rows (`<src_uuid><dst_uuid> -> [optional meta]`; bidirectional = both directions) for sequential scan + concurrent goroutine hydration, exact cascading GC (expiring subject-referenced `audit_log` entries before max TTL), shared-key ref-counting, and Phase 4 GUI graph rendering |
+| **CR-014** | CLI / Tag-Scoped SSH Wrapper | Phase 3 | Captured | `ssh-manager ssh` wrapper command that filters hosts and exposed `ssh-agent` keys by `tags.hierarchy` / `tags.keywords`, launches OpenSSH with a minimal scoped config/agent socket containing only matching connections & keys, and cleans up on exit |
 
 ---
 
@@ -114,3 +118,40 @@ Tracked during hands-on walkthroughs without interrupting evaluation. Items here
 - **Requirements:**
   - Isolate durable tool settings (`tool_config`: load threshold, dirty expiry, debounce interval, conflict defaults, seal metadata) from ephemeral/high-churn state (`runtime_state`: writer lock metadata, dirty timestamps, debounce checkpoints).
   - *(Open detail to confirm: separate named sub-DBs inside `vault.lmdb` vs. separate physical `state.lmdb` file alongside `vault.lmdb` so `state.lmdb` can even be wiped/rebuilt independently without touching `vault.lmdb`.)*
+
+### CR-011 — `known_hosts` Port Suggestion on Invalid `Port` Errors
+- **Motivation:** When a `Host` block has a typo/invalid `Port` (e.g., `Port bogus` or out-of-range), OpenSSH's `~/.ssh/known_hosts` often already contains the exact port previously used for that `HostName` or IP (`[host]:port` for non-22, bare `host` for port 22).
+- **Requirements:**
+  - Read-only scan of `~/.ssh/known_hosts` (and any block-configured `UserKnownHostsFile`) from bottom to top (most recently appended first) matching the block's `HostName` or exact `Host` alias.
+  - Surface the matched port strictly as an advisory `# SUGGESTION:` in CLI diagnostics and inside `conf.errors.d/<uuid>.conf` debug headers (never auto-rewriting silently).
+  - Handle `HashKnownHosts yes` (`|1|...`) entries gracefully (check port 22 HMAC match if hashed; note when non-22 ports cannot be recovered from hashed lines).
+
+### CR-012 — Configurable `audit_log` Retention & Size Limits
+- **Motivation:** Prevent the LMDB `audit_log` sub-DB from growing unbounded over months/years of automated or frequent usage (and avoid ever hitting LMDB `mapsize`).
+- **Requirements:**
+  - Configurable settings stored in `tool_config`:
+    - `audit_max_entries` (e.g., default `5000`)
+    - `audit_max_age` (e.g., default `90d`)
+    - `audit_max_bytes` (e.g., default `10 MiB` hard cap)
+  - Because `audit_log` uses **UUIDv7** keys (CR-009), FIFO pruning simply walks from `lmdb.First` (oldest entries) inside write transactions—fast and zero extra background work.
+  - Optionally apply a matching `backup_max_count` cap (e.g., default `25`) to timestamped render backups under `~/.ssh/ssh-manager/backups/`, **strictly preserving** the immutable `backups/initial/` baseline forever.
+  - Note: TTL/max-age acts as the **maximum** lifetime for a log entry; once **CR-013** is implemented, log entries can also expire early when the subject UUID they reference is deleted.
+
+### CR-013 — Cross-Domain UUID Graph Skeleton DB & Cascading Pruning (Explore Later)
+- **Motivation:** Maintain an exact, lightweight relational skeleton across all LMDB domains using only opaque UUIDs (`CR-009`), enabling exact cascading cleanup when subjects are deleted, safe ref-counting for shared credentials, and direct backing for the Phase 4 Electron graph UI.
+- **Design Concept:**
+  - Dedicated sub-DB (`graph_skeleton`) using one uniform, ultra-simple row layout:
+    - **Key:** `<src_uuid><dst_uuid>` (e.g., 32-byte binary pair or `src:dst`) representing a single directed edge `src -> dst`.
+    - **Bidirectional edges:** Represented simply by writing both `(src, dst)` and `(dst, src)` rows.
+    - **Value:** Optional lightweight metadata appended after the pair (e.g., `edge_type`, timestamps, flags)—zero sensitive payloads (no hostnames, usernames, or key material).
+  - Links objects across all domains: `config_node` ↔ `host_binding` ↔ `identity` ↔ `agent` ↔ `tag` ↔ `audit_log` (subject references) ↔ `ProxyJump` targets.
+  - **Concurrent Reconstruction & k-Hop Subgraph Queries:** Rebuilding the full graph is a single fast sequential LMDB cursor scan over `graph_skeleton` followed by concurrent Go goroutines (`MDB_RDONLY` views) hydrating each UUID; or start from any single UUID (`SetRange(uuid)` prefix seek) and traverse outward by **hop distance `k`** (e.g., 1-hop = every host using a compromised key, 2-hop = downstream `ProxyJump` targets and agents) without loading the entire graph.
+  - **Exact Cascading GC / Pruning:** Deleting a subject UUID prefix-scans its `<src_uuid>*` edges (and matching reverse rows) to cleanly prune orphaned dependent records (bindings, tag links, and subject-referenced `audit_log` entries before their max TTL) while preserving shared objects (e.g., deduplicated SSH keys) that still have incoming edges from other active hosts.
+  - **Phase 4 GUI Synergy:** Directly powers the Electron graph visualizer without runtime cross-table joins.
+
+### CR-014 — Tag-Scoped SSH Launcher (`ssh-manager ssh`)
+- **Motivation:** Let users invoke `ssh` through `ssh-manager` scoped to a specific project/client/tag slice (e.g., `ssh-manager ssh --path business/linode --tag #prod mad1`)—the managed evolution of manually running `ssh -F ~/dev.local/.linode/config`—so both visible host configurations and exposed SSH keys are strictly restricted to the requested tag domain.
+- **Requirements:**
+  - Filter candidate `config_nodes` and linked `identities` via `tags.hierarchy` and `tags.keywords` (`CR-001`) + `graph_skeleton` (`CR-013`).
+  - Pass an ephemeral minimal OpenSSH config (`-F`) containing only the matching host/wildcard blocks, paired in Phase 3 with an ephemeral scoped `ssh-agent` socket exposing only the keys permitted by those tags.
+  - Transparently forward all standard `ssh` CLI flags, arguments, exit codes, and interactive TTY I/O, cleaning up ephemeral artifacts immediately on exit.
