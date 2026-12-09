@@ -19,6 +19,9 @@ type Layout struct {
 	ReviewConfig   string
 	ManagerDir     string
 	LMDBDir        string
+	StateLMDBDir   string
+	PendingDir     string
+	ErrorsDir      string
 	KeychainPath   string
 	RunDir         string
 	WriterLockPath string
@@ -53,6 +56,9 @@ func FromSSHDir(homeDir, sshDir string) *Layout {
 		ReviewConfig:   filepath.Join(sshDir, "ssh-manager-review.conf"),
 		ManagerDir:     mgrDir,
 		LMDBDir:        filepath.Join(mgrDir, "vault.lmdb"),
+		StateLMDBDir:   filepath.Join(mgrDir, "state.lmdb"),
+		PendingDir:     filepath.Join(mgrDir, "conf.pending.d"),
+		ErrorsDir:      filepath.Join(mgrDir, "conf.errors.d"),
 		KeychainPath:   filepath.Join(mgrDir, "ssh-manager.keychain-db"),
 		RunDir:         runDir,
 		WriterLockPath: filepath.Join(runDir, "writer.lock"),

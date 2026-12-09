@@ -1,24 +1,28 @@
 package engine
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"strings"
 
+	"github.com/google/uuid"
+	"github.com/ssh-manager/ssh-manager/internal/config"
 	"github.com/ssh-manager/ssh-manager/internal/sshconfig"
 	"github.com/ssh-manager/ssh-manager/internal/store"
 	"github.com/ssh-manager/ssh-manager/internal/writer"
 )
 
 var (
-	keyNodesOrder       = []byte("nodes/order")
-	keyNodesTrailing    = []byte("nodes/trailing_comments")
-	keySnapInitial      = []byte("initial_import")
-	keySnapMain         = []byte("last_rendered_main")
-	keySnapReview       = []byte("last_rendered_review")
-	prefixNode          = []byte("node/")
-	prefixHostBinding   = []byte("binding/")
+	keyNodesOrder     = []byte("nodes/order")
+	keyNodesTrailing  = []byte("nodes/trailing_comments")
+	keySnapInitial    = []byte("initial_import")
+	keySnapMain       = []byte("last_rendered_main")
+	keySnapReview     = []byte("last_rendered_review")
+	prefixNode        = []byte("node/")
+	prefixRetired     = []byte("retired/")
+	prefixHostBinding = []byte("binding/")
 )
 
 // Snapshot records the canonical last-rendered content and SHA-256 of a managed file.
@@ -62,11 +66,31 @@ type StoredState struct {
 	Initial          *InitialBaseline
 	LastMain         *Snapshot
 	LastReview       *Snapshot
+	NodeSeed         uuid.UUID
+	RetiredIDs       map[string]bool
+	AppConfig        *config.AppConfig
 }
 
 func (e *Engine) LoadState() (*StoredState, error) {
-	st := &StoredState{}
+	st := &StoredState{
+		RetiredIDs: make(map[string]bool),
+		AppConfig:  config.Defaults(),
+	}
 	err := e.Coord.Read(func(tx *store.ReadTx) error {
+		if seed, serr := tx.SubDBSeed(store.DBConfigNodes); serr == nil {
+			st.NodeSeed = seed
+		}
+		if cfg, cerr := tx.LoadAppConfig(); cerr == nil && cfg != nil {
+			st.AppConfig = cfg
+		}
+		if rkvs, rerr := tx.ListPrefix(store.DBConfigNodes, prefixRetired); rerr == nil {
+			for _, kv := range rkvs {
+				id := strings.TrimPrefix(string(kv.Key), string(prefixRetired))
+				if id != "" {
+					st.RetiredIDs[id] = true
+				}
+			}
+		}
 		// Load block order.
 		var order []string
 		if raw, err := tx.Get(store.DBConfigNodes, keyNodesOrder); err == nil {
@@ -150,6 +174,7 @@ func buildPersistOps(prev *StoredState, blocks []*sshconfig.Block, trailing []st
 				ops = append(ops,
 					writer.TxOp{Type: writer.OpDelete, SubDB: store.DBConfigNodes, Key: nodeKey(old.ID)},
 					writer.TxOp{Type: writer.OpDelete, SubDB: store.DBHostBindings, Key: bindingKey(old.ID)},
+					writer.TxOp{Type: writer.OpPut, SubDB: store.DBConfigNodes, Key: retiredKey(old.ID), Value: []byte("1")},
 				)
 			}
 		}
@@ -268,4 +293,50 @@ func extractHostBinding(b *sshconfig.Block) HostBinding {
 }
 
 func nodeKey(id string) []byte    { return append(append([]byte(nil), prefixNode...), []byte(id)...) }
+func retiredKey(id string) []byte { return append(append([]byte(nil), prefixRetired...), []byte(id)...) }
 func bindingKey(id string) []byte { return append(append([]byte(nil), prefixHostBinding...), []byte(id)...) }
+
+// LoadConfig reads the durable structured AppConfig from vault.lmdb/tool_config via MDB_RDONLY.
+func (e *Engine) LoadConfig() (*config.AppConfig, error) {
+	var cfg *config.AppConfig
+	err := e.Coord.Read(func(tx *store.ReadTx) error {
+		var lerr error
+		cfg, lerr = tx.LoadAppConfig()
+		return lerr
+	})
+	if err != nil {
+		return nil, err
+	}
+	return cfg, nil
+}
+
+// SaveConfig validates and atomically persists all logical domains to vault.lmdb/tool_config.
+func (e *Engine) SaveConfig(ctx context.Context, cfg *config.AppConfig, detail string) error {
+	if err := cfg.Validate(); err != nil {
+		return err
+	}
+	doms, err := cfg.MarshalDomains()
+	if err != nil {
+		return err
+	}
+	ops := make([]writer.TxOp, 0, len(doms)+1)
+	for _, domKey := range config.AllDomains {
+		if raw, ok := doms[domKey]; ok {
+			ops = append(ops, writer.TxOp{
+				Type:  writer.OpPut,
+				SubDB: store.DBToolConfig,
+				Key:   []byte(domKey),
+				Value: raw,
+			})
+		}
+	}
+	if detail == "" {
+		detail = "updated tool_config"
+	}
+	ops = append(ops, writer.TxOp{
+		Type:        writer.OpAudit,
+		AuditAction: "config_update",
+		AuditDetail: detail,
+	})
+	return e.Coord.Commit(ctx, writer.TxBatch{Ops: ops})
+}

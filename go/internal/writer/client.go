@@ -19,6 +19,7 @@ import (
 	"github.com/ssh-manager/ssh-manager/internal/codec"
 	"github.com/ssh-manager/ssh-manager/internal/ipckey"
 	"github.com/ssh-manager/ssh-manager/internal/paths"
+	"github.com/ssh-manager/ssh-manager/internal/statekv"
 	"github.com/ssh-manager/ssh-manager/internal/store"
 	"golang.org/x/sys/unix"
 )
@@ -312,20 +313,46 @@ func (c *Coordinator) sendBatchToOwner(ctx context.Context, rec *WriterRecord, b
 	return nil
 }
 
+// ReadState reads a single flat key from state.lmdb directly (MDB_RDONLY).
+// If state.lmdb does not exist yet (e.g., wiped/rebuilding), returns statekv.ErrNotFound.
+func (c *Coordinator) ReadState(key string) (string, error) {
+	if _, err := os.Stat(c.Layout.StateLMDBDir); os.IsNotExist(err) {
+		return "", statekv.ErrNotFound
+	}
+	sdb, err := statekv.Open(c.Layout.StateLMDBDir, statekv.Options{ReadOnly: true})
+	if err != nil {
+		return "", err
+	}
+	defer sdb.Close()
+	return sdb.Get(key)
+}
+
+// ReadAllState returns all flat key-value pairs from state.lmdb directly (MDB_RDONLY).
+func (c *Coordinator) ReadAllState() ([]statekv.Entry, error) {
+	if _, err := os.Stat(c.Layout.StateLMDBDir); os.IsNotExist(err) {
+		return nil, nil
+	}
+	sdb, err := statekv.Open(c.Layout.StateLMDBDir, statekv.Options{ReadOnly: true})
+	if err != nil {
+		return nil, err
+	}
+	defer sdb.Close()
+	return sdb.GetAll()
+}
+
 func (c *Coordinator) readWriterMeta() (*WriterRecord, error) {
-	var rec *WriterRecord
-	err := c.Read(func(tx *store.ReadTx) error {
-		raw, gerr := tx.Get(store.DBMeta, MetaWriterKey)
-		if gerr != nil {
-			return gerr
-		}
-		var r WriterRecord
-		if uerr := jsonUnmarshal(raw, &r); uerr != nil {
-			return uerr
-		}
-		rec = &r
-		return nil
-	})
+	if _, err := os.Stat(c.Layout.StateLMDBDir); os.IsNotExist(err) {
+		return &WriterRecord{State: StateNoWriter}, nil
+	}
+	sdb, err := statekv.Open(c.Layout.StateLMDBDir, statekv.Options{ReadOnly: true})
+	if err != nil {
+		return nil, err
+	}
+	defer sdb.Close()
+	rec, err := readWriterState(sdb)
+	if errors.Is(err, statekv.ErrNotFound) {
+		return &WriterRecord{State: StateNoWriter}, nil
+	}
 	return rec, err
 }
 
@@ -424,11 +451,17 @@ func (c *Coordinator) ResetWriter(ctx context.Context, forceTerminate bool) (*Re
 	}
 	defer st.Close()
 
-	report, err := recoverStaleWhileLocked(st, c.KeyStore, sockDir)
+	stateDB, err := statekv.Open(c.Layout.StateLMDBDir, statekv.Options{ReadOnly: false})
+	if err != nil {
+		return nil, err
+	}
+	defer stateDB.Close()
+
+	report, err := recoverStaleWhileLocked(st, stateDB, c.KeyStore, sockDir)
 	if err != nil {
 		return report, err
 	}
-	if err := writeWriterRecord(st, WriterRecord{State: StateNoWriter}); err != nil {
+	if err := writeWriterState(stateDB, WriterRecord{State: StateNoWriter}); err != nil {
 		return report, err
 	}
 	return report, nil

@@ -65,9 +65,12 @@ type TxOp struct {
 	AuditMeta   map[string]any `json:"audit_meta,omitempty"`
 }
 
-// TxBatch is executed atomically inside a single LMDB write transaction by the active owner.
+// TxBatch is executed atomically inside a single LMDB write transaction by the active owner,
+// optionally followed by flat scalar KV mutations in state.lmdb.
 type TxBatch struct {
-	Ops []TxOp `json:"ops"`
+	Ops          []TxOp            `json:"ops,omitempty"`
+	StatePuts    map[string]string `json:"state_puts,omitempty"`
+	StateDeletes []string          `json:"state_deletes,omitempty"`
 }
 
 type serverHello struct {

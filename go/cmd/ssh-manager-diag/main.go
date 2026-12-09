@@ -11,8 +11,10 @@ import (
 
 	"github.com/ssh-manager/ssh-manager/internal/codec"
 	"github.com/ssh-manager/ssh-manager/internal/engine"
+	"github.com/ssh-manager/ssh-manager/internal/graph"
 	"github.com/ssh-manager/ssh-manager/internal/ipckey"
 	"github.com/ssh-manager/ssh-manager/internal/paths"
+	"github.com/ssh-manager/ssh-manager/internal/statekv"
 	"github.com/ssh-manager/ssh-manager/internal/store"
 	"github.com/ssh-manager/ssh-manager/internal/version"
 	"github.com/ssh-manager/ssh-manager/internal/writer"
@@ -30,11 +32,13 @@ Usage:
 
 Subcommands:
   db [subdb] [--all] [--keys-only] [--full] [--json]
-      Show LMDB sub-DB counts/sizes and inspect stored records (read-only; redacts identities)
+      Show vault.lmdb sub-DB counts/sizes/capacity and inspect records (read-only; redacts identities)
+  state [--json]
+      Inspect flat key-value runtime state entries and sizing in state.lmdb (read-only)
   snapshots [--full] [--json]
       Summarize initial_import baseline files and last rendered config snapshots
   writer [--json]
-      Inspect writer.lock and LMDB _meta/writer ownership state
+      Inspect writer.lock and state.lmdb writer.* ownership state
   audit [--json]
       Print the chronological LMDB audit_log entries
   version [--json]
@@ -69,6 +73,8 @@ func run(argv []string) int {
 	switch sub {
 	case "db":
 		return runDB(layout, rest)
+	case "state":
+		return runState(layout, rest)
 	case "snapshots":
 		return runSnapshots(layout, rest)
 	case "writer":
@@ -157,6 +163,8 @@ func runDB(layout *paths.Layout, argv []string) int {
 		Entries    []dbEntry `json:"entries,omitempty"`
 	}
 
+	envStats, _ := st.Stats()
+
 	var sections []dbSection
 	err = st.View(func(tx *store.ReadTx) error {
 		for _, name := range targetDBs {
@@ -167,7 +175,13 @@ func runDB(layout *paths.Layout, argv []string) int {
 			sec := dbSection{Name: name, Count: len(kvs)}
 			for _, kv := range kvs {
 				sec.TotalBytes += len(kv.Key) + len(kv.Value)
-				ent := dbEntry{Key: string(kv.Key), Bytes: len(kv.Value)}
+				displayKey := string(kv.Key)
+				if name == store.DBGraphSkeleton {
+					if src, dst, derr := graph.DecodeEdgeKey(kv.Key); derr == nil {
+						displayKey = fmt.Sprintf("%s -> %s", src.String(), dst.String())
+					}
+				}
+				ent := dbEntry{Key: displayKey, Bytes: len(kv.Value)}
 				if !*keysOnly && (selected != "" || *showAll) {
 					if name == store.DBIdentities {
 						ent.Value = "<redacted identity record>"
@@ -195,11 +209,13 @@ func runDB(layout *paths.Layout, argv []string) int {
 		enc := json.NewEncoder(os.Stdout)
 		enc.SetEscapeHTML(false)
 		enc.SetIndent("", "  ")
-		_ = enc.Encode(map[string]any{"lmdb_dir": layout.LMDBDir, "sub_dbs": sections})
+		_ = enc.Encode(map[string]any{"lmdb_dir": layout.LMDBDir, "schema_version": store.SchemaVersion, "stats": envStats, "sub_dbs": sections})
 		return 0
 	}
 
-	fmt.Printf("LMDB Store: %s (MDB_RDONLY)\n\n", layout.LMDBDir)
+	fmt.Printf("LMDB Store: %s (Schema v%d, MDB_RDONLY)\n", layout.LMDBDir, store.SchemaVersion)
+	fmt.Printf("Capacity:   used=%d KiB / mapsize=%d KiB (%.1f%%), on_disk=%d KiB\n\n",
+		envStats.UsedBytes/1024, envStats.MapSize/1024, envStats.UtilizationPct, envStats.OnDiskBytes/1024)
 	fmt.Printf("%-20s %8s %10s\n", "SUB-DB", "KEYS", "BYTES")
 	fmt.Println(strings.Repeat("-", 42))
 	for _, sec := range sections {
@@ -225,6 +241,57 @@ func runDB(layout *paths.Layout, argv []string) int {
 			fmt.Printf("\n[%s] (%d bytes)\n", ent.Key, ent.Bytes)
 			fmt.Print(prettyValue(ent.Value, *full))
 		}
+	}
+	return 0
+}
+
+func runState(layout *paths.Layout, argv []string) int {
+	fs := flag.NewFlagSet("state", flag.ContinueOnError)
+	asJSON := fs.Bool("json", false, "output structured JSON")
+	if err := fs.Parse(argv); err != nil {
+		return 2
+	}
+	sdb, err := statekv.Open(layout.StateLMDBDir, statekv.Options{ReadOnly: true})
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "error opening state.lmdb: %v\n", err)
+		return 1
+	}
+	defer sdb.Close()
+
+	entries, err := sdb.GetAll()
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "error reading state.lmdb: %v\n", err)
+		return 1
+	}
+	stats, _ := sdb.Stats()
+
+	if *asJSON {
+		enc := json.NewEncoder(os.Stdout)
+		enc.SetEscapeHTML(false)
+		enc.SetIndent("", "  ")
+		_ = enc.Encode(map[string]any{
+			"state_lmdb_dir": layout.StateLMDBDir,
+			"stats":          stats,
+			"entries":        entries,
+		})
+		return 0
+	}
+
+	fmt.Printf("State LMDB: %s (flat KV, MDB_RDONLY)\n", layout.StateLMDBDir)
+	fmt.Printf("Capacity:   used=%d KiB / mapsize=%d KiB (%.1f%%), on_disk=%d KiB\n\n",
+		stats.UsedBytes/1024, stats.MapSize/1024, stats.UtilizationPct, stats.OnDiskBytes/1024)
+	if len(entries) == 0 {
+		fmt.Println("  (empty)")
+		return 0
+	}
+	fmt.Printf("%-32s %s\n", "KEY", "VALUE")
+	fmt.Println(strings.Repeat("-", 72))
+	for _, e := range entries {
+		val := e.Value
+		if strings.HasSuffix(e.Key, "_b64") && len(val) > 40 {
+			val = val[:40] + "... (redacted/truncated)"
+		}
+		fmt.Printf("%-32s %s\n", e.Key, val)
 	}
 	return 0
 }

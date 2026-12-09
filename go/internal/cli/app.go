@@ -3,6 +3,7 @@ package cli
 import (
 	"bufio"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -11,11 +12,14 @@ import (
 	"time"
 
 	"github.com/ssh-manager/ssh-manager/internal/codec"
+	"github.com/ssh-manager/ssh-manager/internal/config"
 	"github.com/ssh-manager/ssh-manager/internal/dispatch"
 	"github.com/ssh-manager/ssh-manager/internal/engine"
+	"github.com/ssh-manager/ssh-manager/internal/idgen"
 	"github.com/ssh-manager/ssh-manager/internal/ipckey"
 	"github.com/ssh-manager/ssh-manager/internal/paths"
 	"github.com/ssh-manager/ssh-manager/internal/sshconfig"
+	"github.com/ssh-manager/ssh-manager/internal/statekv"
 	"github.com/ssh-manager/ssh-manager/internal/store"
 	"github.com/ssh-manager/ssh-manager/internal/version"
 	"github.com/ssh-manager/ssh-manager/internal/writer"
@@ -176,6 +180,20 @@ func (a *App) registerCommands() {
 		},
 		Handler: a.cmdDoctor,
 	})
+
+	a.Router.Register(&dispatch.CommandDef{
+		Path:    "config",
+		Summary: "Inspect, update, export, or import durable app configuration domains in vault.lmdb/tool_config",
+		Usage:   "ssh-manager config <get [domain[.key]] | set <domain.key> <val> | export [--format yaml|json] [--out <file>] | import <file>>",
+		Handler: a.cmdConfig,
+	})
+
+	a.Router.Register(&dispatch.CommandDef{
+		Path:    "db",
+		Summary: "Database maintenance operations (e.g., compact vault.lmdb via MDB_CP_COMPACT)",
+		Usage:   "ssh-manager db compact [--json]",
+		Handler: a.cmdDB,
+	})
 }
 
 func (a *App) cmdHelp(_ context.Context, _ *dispatch.Request) *dispatch.Response {
@@ -202,7 +220,7 @@ func (a *App) cmdVersion(_ context.Context, _ *dispatch.Request) *dispatch.Respo
 }
 
 func (a *App) cmdInit(ctx context.Context, req *dispatch.Request) *dispatch.Response {
-	for _, d := range []string{a.Layout.SSHDir, a.Layout.ManagerDir, a.Layout.RunDir, a.Layout.BackupsDir} {
+	for _, d := range []string{a.Layout.SSHDir, a.Layout.ManagerDir, a.Layout.RunDir, a.Layout.BackupsDir, a.Layout.PendingDir, a.Layout.ErrorsDir} {
 		if err := paths.EnsureSecureDir(d); err != nil {
 			return dispatch.Fail("INIT_DIR_FAILED", err.Error(), nil)
 		}
@@ -225,22 +243,54 @@ func (a *App) cmdInit(ctx context.Context, req *dispatch.Request) *dispatch.Resp
 		return dispatch.Fail("KEYSTORE_INIT_FAILED", fmt.Sprintf("initialize isolated keystore (%s): %v", ks.Backend(), err), nil)
 	}
 
-	// Initialize LMDB environment and sub-DBs cleanly, then close before any writer spawns.
-	st, err := store.Open(a.Layout.LMDBDir, store.Options{ReadOnly: false, Codec: codec.PassthroughCodec{}})
+	defCfg := config.Defaults()
+	estMapSize := engine.EstimateInitialVaultSize(
+		a.Layout.HomeDir,
+		a.Layout.SSHDir,
+		a.Layout.SSHConfig,
+		defCfg.Storage.InitialSizeMultiplier,
+		defCfg.Storage.MinVaultMapSizeBytes,
+		defCfg.Storage.MaxMapSizeBytes,
+	)
+
+	// Initialize Schema v2 vault.lmdb and flat KV state.lmdb, then close before any writer spawns.
+	st, err := store.Open(a.Layout.LMDBDir, store.Options{
+		ReadOnly:           false,
+		Codec:              codec.PassthroughCodec{},
+		MapSize:            estMapSize,
+		MaxMapSize:         defCfg.Storage.MaxMapSizeBytes,
+		ResizeThresholdPct: defCfg.Storage.ResizeThresholdPct,
+		GrowthFactor:       defCfg.Storage.GrowthFactor,
+	})
 	if err != nil {
 		return dispatch.Fail("LMDB_INIT_FAILED", err.Error(), nil)
 	}
+	actualMapSize := st.MapSize()
 	_ = st.Close()
 
+	sdb, err := statekv.Open(a.Layout.StateLMDBDir, statekv.Options{
+		ReadOnly: false,
+		MapSize:  defCfg.Storage.StateMapSizeBytes,
+	})
+	if err != nil {
+		return dispatch.Fail("STATE_DB_INIT_FAILED", err.Error(), nil)
+	}
+	_ = sdb.Set(statekv.KeyWriterState, string(writer.StateNoWriter))
+	_ = sdb.Close()
+
 	result := map[string]any{
-		"manager_dir":      a.Layout.ManagerDir,
-		"lmdb_dir":         a.Layout.LMDBDir,
-		"keystore_backend": ks.Backend(),
-		"keystore_path":    ks.Location(),
+		"schema_version":      store.SchemaVersion,
+		"manager_dir":         a.Layout.ManagerDir,
+		"lmdb_dir":            a.Layout.LMDBDir,
+		"state_lmdb_dir":      a.Layout.StateLMDBDir,
+		"vault_mapsize_bytes": actualMapSize,
+		"keystore_backend":    ks.Backend(),
+		"keystore_path":       ks.Location(),
 	}
 	var sb strings.Builder
-	sb.WriteString(fmt.Sprintf("Initialized ssh-manager vault at %s\n", a.Layout.ManagerDir))
-	sb.WriteString(fmt.Sprintf("  LMDB store: %s\n", a.Layout.LMDBDir))
+	sb.WriteString(fmt.Sprintf("Initialized ssh-manager vault (Schema v%d) at %s\n", store.SchemaVersion, a.Layout.ManagerDir))
+	sb.WriteString(fmt.Sprintf("  Vault LMDB: %s (estimated mapsize: %d KiB, demand-allocated)\n", a.Layout.LMDBDir, actualMapSize/1024))
+	sb.WriteString(fmt.Sprintf("  State LMDB: %s (flat KV runtime state)\n", a.Layout.StateLMDBDir))
 	sb.WriteString(fmt.Sprintf("  IPC keystore (%s): %s\n", ks.Backend(), ks.Location()))
 
 	if req.BoolFlag("import") {
@@ -360,7 +410,7 @@ func (a *App) cmdList(_ context.Context, req *dispatch.Request) *dispatch.Respon
 		if target == "" {
 			target = "-"
 		}
-		sb.WriteString(fmt.Sprintf("%-18s %-22s %-24s target=%-20s", b.ID, "["+string(b.Status)+"]", b.DisplayName(), target))
+		sb.WriteString(fmt.Sprintf("%-10s %-22s %-24s target=%-20s", idgen.ShortPrefix(b.ID), "["+string(b.Status)+"]", b.DisplayName(), target))
 		if hb.User != "" {
 			sb.WriteString(" user=" + hb.User)
 		}
@@ -393,7 +443,11 @@ func (a *App) cmdShow(_ context.Context, req *dispatch.Request) *dispatch.Respon
 	}
 
 	var matched []*sshconfig.Block
+	allIDs := make([]string, 0, len(st.Blocks))
+	byID := make(map[string]*sshconfig.Block, len(st.Blocks))
 	for _, b := range st.Blocks {
+		allIDs = append(allIDs, b.ID)
+		byID[b.ID] = b
 		if b.ID == query {
 			matched = append(matched, b)
 			continue
@@ -403,6 +457,15 @@ func (a *App) cmdShow(_ context.Context, req *dispatch.Request) *dispatch.Respon
 				matched = append(matched, b)
 				break
 			}
+		}
+	}
+	if len(matched) == 0 {
+		if resolved, rerr := idgen.ResolvePrefix(query, allIDs); rerr == nil {
+			if b, ok := byID[resolved]; ok {
+				matched = append(matched, b)
+			}
+		} else if errors.Is(rerr, idgen.ErrAmbiguousPrefix) {
+			return dispatch.Fail("AMBIGUOUS_ID", rerr.Error(), nil)
 		}
 	}
 	if len(matched) == 0 {
@@ -589,7 +652,7 @@ func (a *App) cmdDoctor(ctx context.Context, req *dispatch.Request) *dispatch.Re
 		sb.WriteString(fmt.Sprintf("[FAIL] read %s: %v\n", a.Layout.SSHConfig, rerr))
 	}
 
-	// 4. Initial baseline check.
+	// 4. Initial baseline & LMDB capacity telemetry check.
 	if st, serr := eng.LoadState(); serr == nil {
 		hasInitial := st.Initial != nil && len(st.Initial.Files) > 0
 		report["has_initial_baseline"] = hasInitial
@@ -600,8 +663,141 @@ func (a *App) cmdDoctor(ctx context.Context, req *dispatch.Request) *dispatch.Re
 		}
 	}
 
+	if vst, verr := store.Open(a.Layout.LMDBDir, store.Options{ReadOnly: true, Codec: codec.PassthroughCodec{}}); verr == nil {
+		if stats, serr := vst.Stats(); serr == nil {
+			report["vault_storage"] = stats
+			sb.WriteString(fmt.Sprintf("[OK]   vault.lmdb (Schema v%d): used=%d KiB / mapsize=%d KiB (%.1f%%), on_disk=%d KiB\n",
+				store.SchemaVersion, stats.UsedBytes/1024, stats.MapSize/1024, stats.UtilizationPct, stats.OnDiskBytes/1024))
+		}
+		_ = vst.Close()
+	}
+	if sdb, serr := statekv.Open(a.Layout.StateLMDBDir, statekv.Options{ReadOnly: true}); serr == nil {
+		if stats, sterr := sdb.Stats(); sterr == nil {
+			report["state_storage"] = stats
+			sb.WriteString(fmt.Sprintf("[OK]   state.lmdb (flat KV): %d key(s), used=%d KiB / mapsize=%d KiB (%.1f%%)\n",
+				stats.Entries, stats.UsedBytes/1024, stats.MapSize/1024, stats.UtilizationPct))
+		}
+		_ = sdb.Close()
+	}
+
 	report["healthy"] = healthy
 	return dispatch.OK(report, sb.String())
+}
+
+func (a *App) cmdConfig(ctx context.Context, req *dispatch.Request) *dispatch.Response {
+	if len(req.Args) == 0 {
+		return dispatch.Fail("MISSING_ARGUMENT", "usage: ssh-manager config <get [domain[.key]] | set <domain.key> <val> | export [--format yaml|json] [--out <file>] | import <file>>", nil)
+	}
+	eng, _, err := a.engine()
+	if err != nil {
+		return dispatch.Fail("ENGINE_INIT_FAILED", err.Error(), nil)
+	}
+
+	sub := strings.ToLower(req.Args[0])
+	switch sub {
+	case "get":
+		cfg, err := eng.LoadConfig()
+		if err != nil {
+			return dispatch.Fail("LOAD_CONFIG_FAILED", err.Error(), nil)
+		}
+		key := ""
+		if len(req.Args) > 1 {
+			key = req.Args[1]
+		}
+		val, err := cfg.Get(key)
+		if err != nil {
+			return dispatch.Fail("UNKNOWN_CONFIG_KEY", err.Error(), nil)
+		}
+		if key == "" {
+			return dispatch.OK(val, cfg.MarshalYAML())
+		}
+		b, _ := json.MarshalIndent(val, "", "  ")
+		return dispatch.OK(map[string]any{"key": key, "value": val}, fmt.Sprintf("%s = %s\n", key, string(b)))
+
+	case "set":
+		if len(req.Args) < 3 {
+			return dispatch.Fail("MISSING_ARGUMENT", "usage: ssh-manager config set <domain.key> <value>", nil)
+		}
+		key, val := req.Args[1], req.Args[2]
+		cfg, err := eng.LoadConfig()
+		if err != nil {
+			return dispatch.Fail("LOAD_CONFIG_FAILED", err.Error(), nil)
+		}
+		if err := cfg.Set(key, val); err != nil {
+			return dispatch.Fail("INVALID_CONFIG_VALUE", err.Error(), nil)
+		}
+		if err := eng.SaveConfig(ctx, cfg, fmt.Sprintf("config set %s=%s", key, val)); err != nil {
+			return dispatch.Fail("SAVE_CONFIG_FAILED", err.Error(), nil)
+		}
+		got, _ := cfg.Get(key)
+		return dispatch.OK(map[string]any{"key": key, "value": got}, fmt.Sprintf("Updated %s = %v\n", key, got))
+
+	case "export":
+		cfg, err := eng.LoadConfig()
+		if err != nil {
+			return dispatch.Fail("LOAD_CONFIG_FAILED", err.Error(), nil)
+		}
+		format := strings.ToLower(req.StringFlag("format", "yaml"))
+		var outStr string
+		switch format {
+		case "yaml", "yml":
+			outStr = cfg.MarshalYAML()
+		case "json":
+			b, merr := json.MarshalIndent(cfg, "", "  ")
+			if merr != nil {
+				return dispatch.Fail("EXPORT_FAILED", merr.Error(), nil)
+			}
+			outStr = string(b) + "\n"
+		default:
+			return dispatch.Fail("INVALID_FORMAT", fmt.Sprintf("unsupported format %q (use yaml or json)", format), nil)
+		}
+		if outPath := req.StringFlag("out", ""); outPath != "" {
+			if werr := os.WriteFile(outPath, []byte(outStr), 0o600); werr != nil {
+				return dispatch.Fail("EXPORT_WRITE_FAILED", werr.Error(), nil)
+			}
+			return dispatch.OK(map[string]any{"format": format, "out": outPath}, fmt.Sprintf("Exported %s config to %s\n", format, outPath))
+		}
+		return dispatch.OK(cfg, outStr)
+
+	case "import":
+		if len(req.Args) < 2 {
+			return dispatch.Fail("MISSING_ARGUMENT", "usage: ssh-manager config import <file.yaml|file.json>", nil)
+		}
+		inPath := req.Args[1]
+		raw, err := os.ReadFile(inPath)
+		if err != nil {
+			return dispatch.Fail("IMPORT_READ_FAILED", err.Error(), nil)
+		}
+		cfg, err := config.ParseImport(raw)
+		if err != nil {
+			return dispatch.Fail("INVALID_CONFIG_FILE", err.Error(), nil)
+		}
+		if err := eng.SaveConfig(ctx, cfg, fmt.Sprintf("config import from %s", inPath)); err != nil {
+			return dispatch.Fail("SAVE_CONFIG_FAILED", err.Error(), nil)
+		}
+		return dispatch.OK(cfg, fmt.Sprintf("Imported durable configuration from %s into vault.lmdb/tool_config\n", inPath))
+
+	default:
+		return dispatch.Fail("UNKNOWN_SUBCOMMAND", fmt.Sprintf("unknown config subcommand %q (use get, set, export, or import)", sub), nil)
+	}
+}
+
+func (a *App) cmdDB(ctx context.Context, req *dispatch.Request) *dispatch.Response {
+	if len(req.Args) == 0 || strings.ToLower(req.Args[0]) != "compact" {
+		return dispatch.Fail("MISSING_ARGUMENT", "usage: ssh-manager db compact [--json]", nil)
+	}
+	eng, _, err := a.engine()
+	if err != nil {
+		return dispatch.Fail("ENGINE_INIT_FAILED", err.Error(), nil)
+	}
+	before, after, err := eng.CompactVault(ctx)
+	if err != nil {
+		return dispatch.Fail("DB_COMPACT_FAILED", err.Error(), nil)
+	}
+	return dispatch.OK(map[string]any{
+		"before_bytes": before,
+		"after_bytes":  after,
+	}, fmt.Sprintf("Compacted vault.lmdb (MDB_CP_COMPACT): %d bytes -> %d bytes\n", before, after))
 }
 
 func (a *App) interactiveConflictPrompt(iss sshconfig.Issue, existing, incoming *sshconfig.Block) (sshconfig.ConflictStrategy, error) {

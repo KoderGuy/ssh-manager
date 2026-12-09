@@ -12,8 +12,10 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/ssh-manager/ssh-manager/internal/idgen"
 	"github.com/ssh-manager/ssh-manager/internal/paths"
 	"github.com/ssh-manager/ssh-manager/internal/sshconfig"
+	"github.com/ssh-manager/ssh-manager/internal/store"
 	"github.com/ssh-manager/ssh-manager/internal/writer"
 )
 
@@ -110,6 +112,9 @@ func (e *Engine) Import(ctx context.Context, strategy sshconfig.ConflictStrategy
 	if err != nil {
 		return nil, err
 	}
+
+	// Assign permanent, never-recycled UUIDv5 IDs seeded by vault.lmdb's config_nodes namespace.
+	assignSeededBlockIDs(prevState, blocks)
 
 	// Validate each active block individually; quarantine invalid blocks rather than failing silently.
 	summary := &ImportSummary{
@@ -368,7 +373,7 @@ func (e *Engine) Sync(ctx context.Context) (*SyncSummary, error) {
 					continue
 				}
 				for _, cand := range parsedDoc.Blocks {
-					cand.ID = "ext-" + shortUUID()
+					cand.ID = nextSeededBlockID(st.NodeSeed, cand, blocks, st.RetiredIDs)
 					cand.SourceFile = e.Layout.ReviewConfig
 					if errMsg := e.validateCandidate(cand, blocks, ""); errMsg != "" {
 						cand.Status = sshconfig.StatusQuarantined
@@ -412,7 +417,7 @@ func (e *Engine) Sync(ctx context.Context) (*SyncSummary, error) {
 
 			// New or externally edited block detected!
 			cand := db.Clone()
-			cand.ID = "ext-" + shortUUID()
+			cand.ID = nextSeededBlockID(st.NodeSeed, cand, blocks, st.RetiredIDs)
 			cand.SourceFile = e.Layout.SSHConfig
 
 			if errMsg := e.validateCandidate(cand, blocks, ""); errMsg != "" {
@@ -446,9 +451,21 @@ func (e *Engine) Confirm(ctx context.Context, ids []string, all bool, renderNow 
 		return nil, err
 	}
 
+	// Collect all pending block IDs so callers can pass either full UUIDs or unique short prefixes.
+	var pendingIDs []string
+	for _, b := range st.Blocks {
+		if b.Status == sshconfig.StatusPendingConfirmation {
+			pendingIDs = append(pendingIDs, b.ID)
+		}
+	}
+
 	idSet := make(map[string]bool, len(ids))
-	for _, id := range ids {
-		idSet[id] = true
+	for _, rawID := range ids {
+		resolved, rerr := idgen.ResolvePrefix(rawID, pendingIDs)
+		if rerr != nil {
+			return nil, fmt.Errorf("resolve pending block ID %q: %w", rawID, rerr)
+		}
+		idSet[resolved] = true
 	}
 
 	blocks := make([]*sshconfig.Block, 0, len(st.Blocks))
@@ -871,6 +888,79 @@ func stripManagedBanner(b *sshconfig.Block) {
 	b.LeadingComments = kept
 }
 
+// EstimateInitialVaultSize inspects rootConfig and any recursively Included files
+// to estimate the initial LMDB mapsize at multiplier (default 3) × expected storage.
+func EstimateInitialVaultSize(homeDir, sshDir, rootConfig string, multiplier int, minBytes, maxBytes int64) int64 {
+	var totalRaw int64
+	if _, err := os.Stat(rootConfig); err == nil {
+		if imp, ierr := sshconfig.ImportRecursive(sshconfig.ImportOptions{
+			HomeDir:        homeDir,
+			SSHDir:         sshDir,
+			RootConfigPath: rootConfig,
+		}); ierr == nil {
+			for _, f := range imp.OriginalFiles {
+				totalRaw += int64(len(f.Content))
+			}
+		} else if fi, serr := os.Stat(rootConfig); serr == nil {
+			totalRaw = fi.Size()
+		}
+	}
+	return store.EstimateInitialMapSize(totalRaw, multiplier, minBytes, maxBytes)
+}
+
+// CompactVault shuts down any idle writer, compacts vault.lmdb via MDB_CP_COMPACT,
+// and atomically swaps the compacted DB into place.
+func (e *Engine) CompactVault(ctx context.Context) (beforeBytes, afterBytes int64, err error) {
+	if _, rerr := e.Coord.ResetWriter(ctx, true); rerr != nil {
+		return 0, 0, fmt.Errorf("stop active writer before compact: %w", rerr)
+	}
+	return store.CompactInPlace(e.Layout.LMDBDir, e.Coord.Codec)
+}
+
+func assignSeededBlockIDs(prev *StoredState, blocks []*sshconfig.Block) {
+	var seed uuid.UUID
+	retired := make(map[string]bool)
+	existingBySig := make(map[string]string)
+	if prev != nil {
+		seed = prev.NodeSeed
+		for id := range prev.RetiredIDs {
+			retired[id] = true
+		}
+		for _, old := range prev.Blocks {
+			if idgen.IsUUIDv5(old.ID) {
+				existingBySig[old.CanonicalSignature()] = old.ID
+			}
+		}
+	}
+	if seed == uuid.Nil {
+		seed = idgen.DeriveSubDBSeed(uuid.NameSpaceOID, store.DBConfigNodes)
+	}
+	used := make(map[string]bool, len(blocks))
+	for idx, b := range blocks {
+		if prevID, ok := existingBySig[b.CanonicalSignature()]; ok && !used[prevID] && !retired[prevID] {
+			b.ID = prevID
+			used[prevID] = true
+			continue
+		}
+		canon := fmt.Sprintf("v2:%s:%s:%s:%d:%s", b.Kind, strings.Join(b.Patterns, ","), b.SourceFile, idx, b.CanonicalSignature())
+		id := idgen.NewObjectID(seed, canon, used, retired)
+		b.ID = id
+		used[id] = true
+	}
+}
+
+func nextSeededBlockID(seed uuid.UUID, cand *sshconfig.Block, existing []*sshconfig.Block, retired map[string]bool) string {
+	if seed == uuid.Nil {
+		seed = idgen.DeriveSubDBSeed(uuid.NameSpaceOID, store.DBConfigNodes)
+	}
+	used := make(map[string]bool, len(existing))
+	for _, b := range existing {
+		used[b.ID] = true
+	}
+	canon := fmt.Sprintf("v2:ext:%s:%s:%s", cand.Kind, strings.Join(cand.Patterns, ","), cand.CanonicalSignature())
+	return idgen.NewObjectID(seed, canon, used, retired)
+}
+
 func replaceBlockByID(blocks []*sshconfig.Block, id string, replacement *sshconfig.Block) {
 	for i, b := range blocks {
 		if b.ID == id {
@@ -878,8 +968,4 @@ func replaceBlockByID(blocks []*sshconfig.Block, id string, replacement *sshconf
 			return
 		}
 	}
-}
-
-func shortUUID() string {
-	return strings.Split(uuid.NewString(), "-")[0]
 }

@@ -328,3 +328,59 @@ func TestSIGKILLCrashRecoveryAndAuthRejection(t *testing.T) {
 		t.Fatalf("cleanup ResetWriter: %v", err)
 	}
 }
+
+func TestStateDBWipeRebuildsWithoutAffectingVault(t *testing.T) {
+	coord, layout, _ := newTestCoordinator(t, 250*time.Millisecond)
+
+	if err := coord.Commit(context.Background(), TxBatch{
+		Ops: []TxOp{{Type: OpPut, SubDB: store.DBTags, Key: []byte("durable"), Value: []byte("safe")}},
+		StatePuts: map[string]string{
+			"config.dirty_at": "2026-12-09T03:00:00Z",
+		},
+	}); err != nil {
+		t.Fatalf("Commit: %v", err)
+	}
+
+	// Verify writer state & telemetry exist in state.lmdb (NOT vault.lmdb/_meta).
+	entries, err := coord.ReadAllState()
+	if err != nil || len(entries) == 0 {
+		t.Fatalf("expected flat entries in state.lmdb, got %d err=%v", len(entries), err)
+	}
+	if err := coord.Read(func(tx *store.ReadTx) error {
+		if _, gerr := tx.Get(store.DBMeta, MetaWriterKey); !errors.Is(gerr, store.ErrNotFound) {
+			return fmt.Errorf("expected _meta/writer absent in vault.lmdb, got err=%v", gerr)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Shut down writer and wipe state.lmdb completely on disk!
+	if _, err := coord.ResetWriter(context.Background(), true); err != nil {
+		t.Fatalf("ResetWriter: %v", err)
+	}
+	if err := os.RemoveAll(layout.StateLMDBDir); err != nil {
+		t.Fatalf("wipe state.lmdb: %v", err)
+	}
+
+	// Durable data in vault.lmdb must be 100% intact, and next Commit must cleanly rebuild state.lmdb.
+	var gotVal []byte
+	if err := coord.Read(func(tx *store.ReadTx) error {
+		var gerr error
+		gotVal, gerr = tx.Get(store.DBTags, []byte("durable"))
+		return gerr
+	}); err != nil || string(gotVal) != "safe" {
+		t.Fatalf("durable vault.lmdb data lost after state.lmdb wipe: got %q err=%v", gotVal, err)
+	}
+	if err := coord.Commit(context.Background(), TxBatch{
+		Ops: []TxOp{{Type: OpPut, SubDB: store.DBTags, Key: []byte("after-wipe"), Value: []byte("ok")}},
+	}); err != nil {
+		t.Fatalf("Commit after state.lmdb wipe failed: %v", err)
+	}
+	if _, err := os.Stat(layout.StateLMDBDir); err != nil {
+		t.Fatalf("expected state.lmdb recreated automatically: %v", err)
+	}
+	if _, err := coord.ResetWriter(context.Background(), true); err != nil {
+		t.Fatalf("final ResetWriter: %v", err)
+	}
+}

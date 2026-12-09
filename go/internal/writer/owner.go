@@ -4,13 +4,14 @@ import (
 	"context"
 	"crypto/hmac"
 	"crypto/rand"
-	"encoding/json"
+	"encoding/base64"
 	"errors"
 	"fmt"
 	"io"
 	"net"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -21,12 +22,13 @@ import (
 	"github.com/ssh-manager/ssh-manager/internal/codec"
 	"github.com/ssh-manager/ssh-manager/internal/ipckey"
 	"github.com/ssh-manager/ssh-manager/internal/paths"
+	"github.com/ssh-manager/ssh-manager/internal/statekv"
 	"github.com/ssh-manager/ssh-manager/internal/store"
 	"golang.org/x/sys/unix"
 )
 
 // DefaultIdleTimeout is the inactivity duration after which an ephemeral writer
-// cleans up its socket, keychain item, and LMDB owner state, then exits.
+// cleans up its socket, keychain item, and state.lmdb owner state, then exits.
 const DefaultIdleTimeout = 5 * time.Second
 
 var umaskMu sync.Mutex
@@ -37,11 +39,7 @@ type OwnerOptions struct {
 	KeyStore    ipckey.Store
 	Codec       codec.RecordCodec
 	IdleTimeout time.Duration
-	// LockFile, if non-nil, is an already-locked flock file descriptor inherited
-	// from the spawning process (eliminating any race window on handoff).
-	LockFile *os.File
-	// ReadyWriter, if non-nil, receives "READY\n" once HAS_WRITER is committed and
-	// the socket is listening, then is closed.
+	LockFile    *os.File
 	ReadyWriter *os.File
 }
 
@@ -56,7 +54,7 @@ type RecoveryReport struct {
 	ClearedLMDBReaders int      `json:"cleared_lmdb_readers"`
 }
 
-// RunOwner assumes single-writer ownership of the LMDB database, listens on a
+// RunOwner assumes single-writer ownership of vault.lmdb + state.lmdb, listens on a
 // fresh randomized Unix socket authenticated by a per-owner keychain key, serves
 // incoming atomic TxBatch commits, and cleanly terminates after IdleTimeout.
 func RunOwner(ctx context.Context, opts OwnerOptions) error {
@@ -101,16 +99,24 @@ func RunOwner(ctx context.Context, opts OwnerOptions) error {
 		Codec:    opts.Codec,
 	})
 	if err != nil {
-		return fmt.Errorf("open lmdb for writing: %w", err)
+		return fmt.Errorf("open vault.lmdb for writing: %w", err)
 	}
 	defer st.Close()
 
+	stateDB, err := statekv.Open(opts.Layout.StateLMDBDir, statekv.Options{
+		ReadOnly: false,
+	})
+	if err != nil {
+		return fmt.Errorf("open state.lmdb for writing: %w", err)
+	}
+	defer stateDB.Close()
+
 	// Step 1: Crash recovery if a previous writer died holding non-NO_WRITER state.
-	if _, err := recoverStaleWhileLocked(st, opts.KeyStore, sockDir); err != nil {
+	if _, err := recoverStaleWhileLocked(st, stateDB, opts.KeyStore, sockDir); err != nil {
 		return fmt.Errorf("crash recovery: %w", err)
 	}
 
-	// Step 2: Transition LMDB _meta/writer -> ASSUMING_WRITER.
+	// Step 2: Transition state.lmdb writer.* -> ASSUMING_WRITER.
 	ownerID := uuid.NewString()
 	nowStr := time.Now().UTC().Format(time.RFC3339Nano)
 	assuming := WriterRecord{
@@ -119,11 +125,10 @@ func RunOwner(ctx context.Context, opts OwnerOptions) error {
 		PID:       os.Getpid(),
 		StartedAt: nowStr,
 	}
-	if err := writeWriterRecord(st, assuming); err != nil {
+	if err := writeWriterState(stateDB, assuming); err != nil {
 		return fmt.Errorf("commit ASSUMING_WRITER: %w", err)
 	}
 
-	// Ensure clean rollback to NO_WRITER if startup fails midway.
 	var (
 		keychainItem string
 		sockPath     string
@@ -136,7 +141,7 @@ func RunOwner(ctx context.Context, opts OwnerOptions) error {
 		if ln != nil {
 			_ = ln.Close()
 		}
-		_ = writeWriterRecord(st, WriterRecord{State: StateNoWriter})
+		_ = writeWriterState(stateDB, WriterRecord{State: StateNoWriter})
 		if keychainItem != "" {
 			_ = opts.KeyStore.DeleteKey(keychainItem)
 		}
@@ -179,7 +184,7 @@ func RunOwner(ctx context.Context, opts OwnerOptions) error {
 		return fmt.Errorf("listen %s: %w", sockPath, err)
 	}
 
-	// Step 5: Encrypt {socket_path, session_nonce, owner_id} and commit HAS_WRITER.
+	// Step 5: Encrypt {socket_path, session_nonce, owner_id} and commit HAS_WRITER in state.lmdb.
 	encPayload, err := EncryptPayload(ownerKey, SocketPayload{
 		SocketPath:   sockPath,
 		SessionNonce: sessionNonce,
@@ -197,10 +202,11 @@ func RunOwner(ctx context.Context, opts OwnerOptions) error {
 		KeychainItem:     keychainItem,
 		EncryptedPayload: encPayload,
 	}
-	if err := writeWriterRecord(st, hasWriter); err != nil {
+	if err := writeWriterState(stateDB, hasWriter); err != nil {
 		cleanup()
 		return fmt.Errorf("commit HAS_WRITER: %w", err)
 	}
+	refreshStorageTelemetry(st, stateDB)
 
 	// Notify spawning parent immediately if a readiness pipe was provided.
 	if opts.ReadyWriter != nil {
@@ -221,7 +227,6 @@ func RunOwner(ctx context.Context, opts OwnerOptions) error {
 		})
 	}
 
-	// Idle & context monitor goroutine.
 	monitorDone := make(chan struct{})
 	go func() {
 		defer close(monitorDone)
@@ -246,7 +251,6 @@ func RunOwner(ctx context.Context, opts OwnerOptions) error {
 					stopAccept()
 					return
 				}
-				// A write is still in-flight; re-arm timer.
 				timer.Reset(opts.IdleTimeout)
 			}
 		}
@@ -259,7 +263,6 @@ func RunOwner(ctx context.Context, opts OwnerOptions) error {
 			if errors.Is(aerr, net.ErrClosed) {
 				break
 			}
-			// Transient error; check if cancelled.
 			if ctx.Err() != nil {
 				break
 			}
@@ -275,11 +278,10 @@ func RunOwner(ctx context.Context, opts OwnerOptions) error {
 				signalActivity(activityCh)
 				wg.Done()
 			}()
-			handleClientConn(c, st, &writeMu, ownerID, authKey)
+			handleClientConn(c, st, stateDB, &writeMu, ownerID, authKey)
 		}(conn)
 	}
 
-	// Drain all in-flight write requests before tearing down LMDB, keychain, and socket.
 	wg.Wait()
 	stopAccept()
 	<-monitorDone
@@ -287,7 +289,7 @@ func RunOwner(ctx context.Context, opts OwnerOptions) error {
 	return nil
 }
 
-func handleClientConn(conn net.Conn, st *store.Store, writeMu *sync.Mutex, ownerID string, authKey []byte) {
+func handleClientConn(conn net.Conn, st *store.Store, stateDB *statekv.StateDB, writeMu *sync.Mutex, ownerID string, authKey []byte) {
 	_ = conn.SetDeadline(time.Now().Add(15 * time.Second))
 
 	// Layer 1: Kernel peer UID check.
@@ -330,7 +332,7 @@ func handleClientConn(conn net.Conn, st *store.Store, writeMu *sync.Mutex, owner
 	}
 
 	writeMu.Lock()
-	err := executeBatch(st, batch)
+	err := executeBatch(st, stateDB, batch)
 	writeMu.Unlock()
 	if err != nil {
 		_ = writeFrame(conn, commitResp{OK: false, Error: err.Error()})
@@ -339,52 +341,94 @@ func handleClientConn(conn net.Conn, st *store.Store, writeMu *sync.Mutex, owner
 	_ = writeFrame(conn, commitResp{OK: true})
 }
 
-func executeBatch(st *store.Store, batch TxBatch) error {
-	return st.Update(func(tx *store.WriteTx) error {
-		for _, op := range batch.Ops {
-			switch op.Type {
-			case OpPut:
-				if op.SubDB == store.DBMeta && string(op.Key) == string(MetaWriterKey) {
-					return errors.New("clients may not overwrite _meta/writer directly")
+func executeBatch(st *store.Store, stateDB *statekv.StateDB, batch TxBatch) error {
+	if len(batch.Ops) > 0 {
+		if err := st.Update(func(tx *store.WriteTx) error {
+			for _, op := range batch.Ops {
+				switch op.Type {
+				case OpPut:
+					if op.SubDB == store.DBMeta && string(op.Key) == string(MetaWriterKey) {
+						return errors.New("clients may not overwrite _meta/writer directly")
+					}
+					if err := tx.Put(op.SubDB, op.Key, op.Value); err != nil {
+						return err
+					}
+				case OpDelete:
+					if op.SubDB == store.DBMeta && string(op.Key) == string(MetaWriterKey) {
+						return errors.New("clients may not delete _meta/writer directly")
+					}
+					if err := tx.Delete(op.SubDB, op.Key); err != nil {
+						return err
+					}
+				case OpAudit:
+					if err := tx.AppendAudit(op.AuditAction, op.AuditDetail, op.AuditMeta); err != nil {
+						return err
+					}
+				default:
+					return fmt.Errorf("unknown tx op type %q", op.Type)
 				}
-				if err := tx.Put(op.SubDB, op.Key, op.Value); err != nil {
-					return err
-				}
-			case OpDelete:
-				if op.SubDB == store.DBMeta && string(op.Key) == string(MetaWriterKey) {
-					return errors.New("clients may not delete _meta/writer directly")
-				}
-				if err := tx.Delete(op.SubDB, op.Key); err != nil {
-					return err
-				}
-			case OpAudit:
-				if err := tx.AppendAudit(op.AuditAction, op.AuditDetail, op.AuditMeta); err != nil {
-					return err
-				}
-			default:
-				return fmt.Errorf("unknown tx op type %q", op.Type)
 			}
+			return nil
+		}); err != nil {
+			return err
 		}
-		return nil
-	})
-}
-
-func recoverStaleWhileLocked(st *store.Store, ks ipckey.Store, sockDir string) (*RecoveryReport, error) {
-	report := &RecoveryReport{}
-	cleared, err := st.ReaderCheck()
-	if err == nil {
-		report.ClearedLMDBReaders = cleared
 	}
 
-	rec, err := readWriterRecord(st)
-	if err != nil && !errors.Is(err, store.ErrNotFound) {
+	if len(batch.StatePuts) > 0 || len(batch.StateDeletes) > 0 {
+		// Prevent clients from clobbering writer.* state keys directly.
+		for k := range batch.StatePuts {
+			if strings.HasPrefix(k, "writer.") {
+				return fmt.Errorf("clients may not overwrite runtime key %q directly", k)
+			}
+		}
+		for _, k := range batch.StateDeletes {
+			if strings.HasPrefix(k, "writer.") {
+				return fmt.Errorf("clients may not delete runtime key %q directly", k)
+			}
+		}
+		if err := stateDB.SetMany(batch.StatePuts, batch.StateDeletes); err != nil {
+			return fmt.Errorf("update state.lmdb: %w", err)
+		}
+	}
+
+	_ = stateDB.Set(statekv.KeyWriterHeartbeat, time.Now().UTC().Format(time.RFC3339Nano))
+	refreshStorageTelemetry(st, stateDB)
+	return nil
+}
+
+func refreshStorageTelemetry(st *store.Store, stateDB *statekv.StateDB) {
+	puts := make(map[string]string, 5)
+	if vst, err := st.Stats(); err == nil {
+		puts[statekv.KeyStorageVaultMapSize] = strconv.FormatInt(vst.MapSize, 10)
+		puts[statekv.KeyStorageVaultUsedBytes] = strconv.FormatInt(vst.UsedBytes, 10)
+		puts[statekv.KeyStorageVaultUtilPct] = fmt.Sprintf("%.2f", vst.UtilizationPct)
+	}
+	if sst, err := stateDB.Stats(); err == nil {
+		puts[statekv.KeyStorageStateMapSize] = strconv.FormatInt(sst.MapSize, 10)
+		puts[statekv.KeyStorageStateUsedBytes] = strconv.FormatInt(sst.UsedBytes, 10)
+	}
+	if len(puts) > 0 {
+		_ = stateDB.SetMany(puts, nil)
+	}
+}
+
+func recoverStaleWhileLocked(st *store.Store, stateDB *statekv.StateDB, ks ipckey.Store, sockDir string) (*RecoveryReport, error) {
+	report := &RecoveryReport{}
+	if cleared, err := st.ReaderCheck(); err == nil {
+		report.ClearedLMDBReaders += cleared
+	}
+	if cleared, err := stateDB.ReaderCheck(); err == nil {
+		report.ClearedLMDBReaders += cleared
+	}
+
+	rec, err := readWriterState(stateDB)
+	if err != nil && !errors.Is(err, statekv.ErrNotFound) {
 		return report, err
 	}
 	if rec == nil || rec.State == "" || rec.State == StateNoWriter {
 		return report, nil
 	}
 
-	// Lock is held exclusively by us, so any non-NO_WRITER record is guaranteed stale/crashed.
 	report.HadStaleRecord = true
 	report.PreviousState = string(rec.State)
 	report.PreviousOwnerID = rec.OwnerID
@@ -404,7 +448,6 @@ func recoverStaleWhileLocked(st *store.Store, ks ipckey.Store, sockDir string) (
 		}
 	}
 
-	// Sweep any orphaned dead *.sock files inside our verified 0700 runtime dir.
 	if entries, rerr := os.ReadDir(sockDir); rerr == nil {
 		for _, e := range entries {
 			if !strings.HasSuffix(e.Name(), ".sock") {
@@ -491,24 +534,65 @@ func acquireWriterLock(lockPath string) (*os.File, error) {
 	return f, nil
 }
 
-func writeWriterRecord(st *store.Store, rec WriterRecord) error {
-	raw, err := json.Marshal(rec)
-	if err != nil {
-		return err
+// writeWriterState writes WriterRecord fields as flat scalar keys in state.lmdb.
+func writeWriterState(stateDB *statekv.StateDB, rec WriterRecord) error {
+	puts := map[string]string{
+		statekv.KeyWriterState:     string(rec.State),
+		statekv.KeyWriterHeartbeat: time.Now().UTC().Format(time.RFC3339Nano),
 	}
-	return st.Put(store.DBMeta, MetaWriterKey, raw)
+	var dels []string
+	setOrDel := func(k, v string) {
+		if v == "" {
+			dels = append(dels, k)
+		} else {
+			puts[k] = v
+		}
+	}
+	setOrDel(statekv.KeyWriterOwnerID, rec.OwnerID)
+	if rec.PID > 0 {
+		puts[statekv.KeyWriterPID] = strconv.Itoa(rec.PID)
+	} else {
+		dels = append(dels, statekv.KeyWriterPID)
+	}
+	setOrDel(statekv.KeyWriterStartedAt, rec.StartedAt)
+	setOrDel(statekv.KeyWriterKeychainItem, rec.KeychainItem)
+	if len(rec.EncryptedPayload) > 0 {
+		puts[statekv.KeyWriterEncryptedPayload] = base64.StdEncoding.EncodeToString(rec.EncryptedPayload)
+	} else {
+		dels = append(dels, statekv.KeyWriterEncryptedPayload)
+	}
+	return stateDB.SetMany(puts, dels)
 }
 
-func readWriterRecord(st *store.Store) (*WriterRecord, error) {
-	raw, err := st.Get(store.DBMeta, MetaWriterKey)
+// readWriterState reconstructs WriterRecord from flat scalar keys in state.lmdb.
+func readWriterState(stateDB *statekv.StateDB) (*WriterRecord, error) {
+	stStr, err := stateDB.Get(statekv.KeyWriterState)
 	if err != nil {
 		return nil, err
 	}
-	var rec WriterRecord
-	if err := json.Unmarshal(raw, &rec); err != nil {
-		return nil, err
+	rec := &WriterRecord{
+		State: WriterState(stStr),
 	}
-	return &rec, nil
+	if v, err := stateDB.Get(statekv.KeyWriterOwnerID); err == nil {
+		rec.OwnerID = v
+	}
+	if v, err := stateDB.Get(statekv.KeyWriterPID); err == nil {
+		rec.PID, _ = strconv.Atoi(v)
+	}
+	if v, err := stateDB.Get(statekv.KeyWriterStartedAt); err == nil {
+		rec.StartedAt = v
+	}
+	if v, err := stateDB.Get(statekv.KeyWriterKeychainItem); err == nil {
+		rec.KeychainItem = v
+	}
+	if v, err := stateDB.Get(statekv.KeyWriterEncryptedPayload); err == nil && v != "" {
+		dec, derr := base64.StdEncoding.DecodeString(v)
+		if derr != nil {
+			return nil, fmt.Errorf("decode writer payload: %w", derr)
+		}
+		rec.EncryptedPayload = dec
+	}
+	return rec, nil
 }
 
 func signalActivity(ch chan struct{}) {
