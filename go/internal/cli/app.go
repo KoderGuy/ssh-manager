@@ -17,6 +17,7 @@ import (
 	"github.com/ssh-manager/ssh-manager/internal/paths"
 	"github.com/ssh-manager/ssh-manager/internal/sshconfig"
 	"github.com/ssh-manager/ssh-manager/internal/store"
+	"github.com/ssh-manager/ssh-manager/internal/version"
 	"github.com/ssh-manager/ssh-manager/internal/writer"
 )
 
@@ -73,6 +74,13 @@ func (a *App) registerCommands() {
 		Summary: "Show available ssh-manager commands",
 		Usage:   "ssh-manager help",
 		Handler: a.cmdHelp,
+	})
+
+	a.Router.Register(&dispatch.CommandDef{
+		Path:    "version",
+		Summary: "Show ssh-manager SemVer and build number",
+		Usage:   "ssh-manager version [--json]",
+		Handler: a.cmdVersion,
 	})
 
 	a.Router.Register(&dispatch.CommandDef{
@@ -186,6 +194,11 @@ func (a *App) cmdHelp(_ context.Context, _ *dispatch.Request) *dispatch.Response
 	sb.WriteString("  stdio        Run newline-delimited JSON dispatcher on stdin/stdout (Electron GUI mode)\n")
 	sb.WriteString("\nGlobal flags:\n  --json       Output structured JSON\n  --help, -h   Show help\n")
 	return dispatch.OK(map[string]any{"commands": list}, sb.String())
+}
+
+func (a *App) cmdVersion(_ context.Context, _ *dispatch.Request) *dispatch.Response {
+	info := version.Current()
+	return dispatch.OK(info, fmt.Sprintf("ssh-manager %s\n", info.Full))
 }
 
 func (a *App) cmdInit(ctx context.Context, req *dispatch.Request) *dispatch.Response {

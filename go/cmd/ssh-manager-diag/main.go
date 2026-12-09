@@ -14,6 +14,7 @@ import (
 	"github.com/ssh-manager/ssh-manager/internal/ipckey"
 	"github.com/ssh-manager/ssh-manager/internal/paths"
 	"github.com/ssh-manager/ssh-manager/internal/store"
+	"github.com/ssh-manager/ssh-manager/internal/version"
 	"github.com/ssh-manager/ssh-manager/internal/writer"
 )
 
@@ -36,12 +37,24 @@ Subcommands:
       Inspect writer.lock and LMDB _meta/writer ownership state
   audit [--json]
       Print the chronological LMDB audit_log entries
+  version [--json]
+      Show ssh-manager-diag SemVer and build number
 `)
 }
 
 func run(argv []string) int {
 	if len(argv) == 0 || argv[0] == "-h" || argv[0] == "--help" || argv[0] == "help" {
 		usage()
+		return 0
+	}
+	if argv[0] == "--version" || argv[0] == "-v" || argv[0] == "version" {
+		if len(argv) > 1 && argv[1] == "--json" {
+			enc := json.NewEncoder(os.Stdout)
+			enc.SetIndent("", "  ")
+			_ = enc.Encode(version.Current())
+			return 0
+		}
+		fmt.Fprintf(os.Stdout, "ssh-manager-diag %s\n", version.Full())
 		return 0
 	}
 

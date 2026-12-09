@@ -14,6 +14,7 @@ import (
 	"github.com/ssh-manager/ssh-manager/internal/codec"
 	"github.com/ssh-manager/ssh-manager/internal/ipckey"
 	"github.com/ssh-manager/ssh-manager/internal/paths"
+	"github.com/ssh-manager/ssh-manager/internal/version"
 	"github.com/ssh-manager/ssh-manager/internal/writer"
 )
 
@@ -25,6 +26,10 @@ func run(argv []string) int {
 	// Hidden internal entrypoint for the detached 5-second ephemeral writer owner.
 	if len(argv) > 0 && argv[0] == "__writer" {
 		return runEphemeralWriter(argv[1:])
+	}
+	if len(argv) > 0 && (argv[0] == "--version" || argv[0] == "-v") {
+		fmt.Fprintf(os.Stdout, "ssh-manager %s\n", version.Full())
+		return 0
 	}
 
 	layout, err := paths.Resolve()

@@ -1,0 +1,9 @@
+# DO NOT EDIT MANUALLY — managed exclusively by tools/semver/semver.sh
+# Manual edits break CHECKSUM verification and are rejected by the build system.
+FORMAT=1
+MAJOR=0
+MINOR=0
+PATCH=1
+BUILD=1
+HIGH_WATER=0.0.1+1
+CHECKSUM=183c9f6983bdec607edaad0a0de614d1353f8d1e5c9b639a27940cd5f56e5f65

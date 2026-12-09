@@ -2,15 +2,30 @@
 # so github.com/PowerDNS/lmdb-go compiles against its vendored LMDB headers.
 export CGO_CFLAGS := -O2 -g
 
-.PHONY: build build-diag build-all test clean testrun-up testrun-diff testrun-reset testrun-destroy testrun-macos-up testrun-macos-diff testrun-macos-reset testrun-macos-destroy
+SEMVER_FILE := $(abspath ../.semver.state)
+include ../tools/semver/semver.mk
 
-build:
-	go build -o bin/ssh-manager ./cmd/ssh-manager
+VERSION_PKG := github.com/ssh-manager/ssh-manager/internal/version
 
-build-diag:
-	go build -o bin/ssh-manager-diag ./cmd/ssh-manager-diag
+.PHONY: build build-diag build-all _build-main _build-diag test clean testrun-up testrun-diff testrun-reset testrun-destroy testrun-macos-up testrun-macos-diff testrun-macos-reset testrun-macos-destroy
 
-build-all: build build-diag
+build: version-next-build _build-main
+
+build-diag: version-next-build _build-diag
+
+build-all: version-next-build _build-main _build-diag
+
+_build-main:
+	@VER=$$(sh "$(SEMVER_SH)" --file "$(SEMVER_FILE)" show --semver); \
+	 BLD=$$(sh "$(SEMVER_SH)" --file "$(SEMVER_FILE)" show --build); \
+	 echo "Building ssh-manager $$VER+$$BLD ..."; \
+	 go build -ldflags "-X $(VERSION_PKG).SemVer=$$VER -X $(VERSION_PKG).Build=$$BLD" -o bin/ssh-manager ./cmd/ssh-manager
+
+_build-diag:
+	@VER=$$(sh "$(SEMVER_SH)" --file "$(SEMVER_FILE)" show --semver); \
+	 BLD=$$(sh "$(SEMVER_SH)" --file "$(SEMVER_FILE)" show --build); \
+	 echo "Building ssh-manager-diag $$VER+$$BLD ..."; \
+	 go build -ldflags "-X $(VERSION_PKG).SemVer=$$VER -X $(VERSION_PKG).Build=$$BLD" -o bin/ssh-manager-diag ./cmd/ssh-manager-diag
 
 test:
 	go test -race ./...
