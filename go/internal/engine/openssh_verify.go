@@ -68,7 +68,12 @@ func (v *OpenSSHVerifier) VerifyFiles(mainContent, reviewContent string, probeHo
 	}
 
 	for _, h := range hosts {
-		cmd := exec.Command(v.SSHBinary, "-F", mainTmp, "-G", h)
+		args := []string{"-F", mainTmp, "-G"}
+		if os.Getenv("SSH_MANAGER_IGNORE_MACOS_OPTS") == "1" {
+			args = append([]string{"-o", "IgnoreUnknown=UseKeychain"}, args...)
+		}
+		args = append(args, h)
+		cmd := exec.Command(v.SSHBinary, args...)
 		var stderr bytes.Buffer
 		cmd.Stderr = &stderr
 		if err := cmd.Run(); err != nil {

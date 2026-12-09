@@ -1,0 +1,175 @@
+# Lima OverlayFS disposable test-run sandbox for ssh-manager (Debian 13).
+#
+# Design goals & safety guarantees:
+# - Guest OS: Debian 13 (Trixie, ARM64/AMD64).
+# - Literal path parity: `user.home` is set to the exact host `$HOME` path
+#   (e.g. `/Users/<you>` on macOS, `/home/<you>` on Linux) and the repo is mounted
+#   at its exact host path—zero path conversions, zero symlinks, zero parameter variance.
+# - All host-backed filesystems are mounted STRICTLY READ-ONLY (`writable: false`)
+#   at `/mnt/real-home` and `/mnt/real-src`, and exposed solely through in-RAM `tmpfs`
+#   OverlayFS mounts whose `upperdir` layers start completely empty.
+# - `$HOME/.ssh/ssh-manager` is backed by a dedicated empty in-RAM `tmpfs` layer so
+#   LMDB's writable `mmap`/`flock` avoids overlayfs copy-up issues and never sees host DBs.
+# - Lima's SSH access key is stored outside `$HOME` in `/etc/lima-authorized-keys/%u`
+#   via `sshd_config.d` so overlaying `$HOME` never breaks `limactl shell` or pollutes `upperdir`.
+
+minimumLimaVersion: 2.0.0
+
+base:
+  - template:_images/debian-13
+
+vmType: "vz"
+mountType: "virtiofs"
+cpus: 2
+memory: "2GiB"
+disk: "15GiB"
+
+param:
+  RepoDir: "/Volumes/Dev/ssh-manager"
+  HostHome: "/Users/lima"
+
+user:
+  home: "{{.Param.HostHome}}"
+
+mounts:
+  - location: "~"
+    mountPoint: "/mnt/real-home"
+    writable: false
+  - location: "{{.Param.RepoDir}}"
+    mountPoint: "/mnt/real-src"
+    writable: false
+
+env:
+  # Allows macOS-specific OpenSSH options (like UseKeychain yes) inside real
+  # macOS ~/.ssh/config files to pass Debian Linux `ssh -F -G` validation cleanly.
+  SSH_MANAGER_IGNORE_MACOS_OPTS: "1"
+
+provision:
+  - mode: system
+    script: |
+      #!/usr/bin/env bash
+      set -eux -o pipefail
+      export DEBIAN_FRONTEND=noninteractive
+
+      apt-get update -y
+      apt-get install -y --no-install-recommends \
+        golang-go \
+        gcc \
+        libc6-dev \
+        openssh-client \
+        procps \
+        diffutils \
+        ca-certificates
+
+      # Preserve Lima's SSH access outside $HOME before overlaying $HOME so
+      # `limactl shell` always works without modifying ~/.ssh/authorized_keys in upperdir.
+      mkdir -p /etc/lima-authorized-keys
+      chmod 0755 /etc/lima-authorized-keys
+      cat >/etc/ssh/sshd_config.d/99-lima-testrun.conf <<'EOF'
+      AuthorizedKeysFile /etc/lima-authorized-keys/%u .ssh/authorized_keys
+      EOF
+      chmod 0644 /etc/ssh/sshd_config.d/99-lima-testrun.conf
+      systemctl reload ssh || systemctl reload sshd || true
+
+      # Helper inside VM to (re)mount empty in-RAM OverlayFS layers over read-only host mounts.
+      cat >/usr/local/sbin/ssh-manager-setup-overlay <<'EOF'
+      #!/usr/bin/env bash
+      set -euo pipefail
+
+      TARGET_USER="${1:?target user required}"
+      REPO_DIR="${2:?repo dir required}"
+      GUEST_HOME="$(getent passwd "$TARGET_USER" | cut -d: -f6)"
+      TARGET_UID="$(id -u "$TARGET_USER")"
+      TARGET_GID="$(id -g "$TARGET_USER")"
+
+      # Capture Lima's authorized_keys once before $GUEST_HOME is overlaid.
+      LIMA_AUTH_DEST="/etc/lima-authorized-keys/${TARGET_USER}"
+      if [[ ! -f "$LIMA_AUTH_DEST" && -f "${GUEST_HOME}/.ssh/authorized_keys" ]]; then
+        cp "${GUEST_HOME}/.ssh/authorized_keys" "$LIMA_AUTH_DEST"
+        chown "$TARGET_UID:$TARGET_GID" "$LIMA_AUTH_DEST"
+        chmod 0600 "$LIMA_AUTH_DEST"
+      fi
+
+      OVL_ROOT="/run/ssh-manager-overlay"
+      MGR_MOUNT="${GUEST_HOME}/.ssh/ssh-manager"
+
+      # Must not have CWD inside mounts while unmounting.
+      cd /
+
+      for mp in "$MGR_MOUNT" "$GUEST_HOME" "$REPO_DIR" "$OVL_ROOT"; do
+        if mountpoint -q "$mp" 2>/dev/null; then
+          umount -l "$mp" || true
+        fi
+      done
+
+      mkdir -p "$OVL_ROOT" "$GUEST_HOME" "$REPO_DIR"
+      mount -t tmpfs -o size=512M,mode=0700,uid="$TARGET_UID",gid="$TARGET_GID" tmpfs "$OVL_ROOT"
+
+      # Create completely empty RAM upper/work layers for $HOME, $REPO_DIR, and LMDB.
+      mkdir -p \
+        "$OVL_ROOT/home-upper" "$OVL_ROOT/home-work" \
+        "$OVL_ROOT/src-upper"  "$OVL_ROOT/src-work" \
+        "$OVL_ROOT/lmdb"
+      chown -R "$TARGET_UID:$TARGET_GID" "$OVL_ROOT"
+      chmod 0700 \
+        "$OVL_ROOT/home-upper" "$OVL_ROOT/home-work" \
+        "$OVL_ROOT/src-upper"  "$OVL_ROOT/src-work" \
+        "$OVL_ROOT/lmdb"
+
+      # 1. Full-$HOME OverlayFS at literal host $HOME path (e.g. /Users/<user> or /home/<user>).
+      mount -t overlay overlay \
+        -o "lowerdir=/mnt/real-home,upperdir=${OVL_ROOT}/home-upper,workdir=${OVL_ROOT}/home-work" \
+        "$GUEST_HOME"
+
+      # 2. Repo OverlayFS at literal host repo path (e.g. /Volumes/Dev/ssh-manager).
+      mount -t overlay overlay \
+        -o "lowerdir=/mnt/real-src,upperdir=${OVL_ROOT}/src-upper,workdir=${OVL_ROOT}/src-work" \
+        "$REPO_DIR"
+
+      # 3. Dedicated empty native tmpfs layer over ~/.ssh/ssh-manager so LMDB uses native
+      #    mmap/flock and starts completely isolated from any host ~/.ssh/ssh-manager DB.
+      mkdir -p "${GUEST_HOME}/.ssh" "$MGR_MOUNT"
+      chown "$TARGET_UID:$TARGET_GID" "${GUEST_HOME}/.ssh" "$MGR_MOUNT"
+      chmod 0700 "${GUEST_HOME}/.ssh" "$MGR_MOUNT"
+      mount --bind "$OVL_ROOT/lmdb" "$MGR_MOUNT"
+      chown "$TARGET_UID:$TARGET_GID" "$MGR_MOUNT"
+      chmod 0700 "$MGR_MOUNT"
+      EOF
+      chmod 0755 /usr/local/sbin/ssh-manager-setup-overlay
+
+      # Helper to build unmodified linux ssh-manager from the repo without polluting $HOME upperdir.
+      cat >/usr/local/sbin/ssh-manager-build-local <<'EOF'
+      #!/usr/bin/env bash
+      set -euo pipefail
+      REPO_DIR="${1:?repo dir required}"
+      export GOCACHE=/tmp/ssh-manager-gocache
+      export GOMODCACHE=/tmp/ssh-manager-gomodcache
+      export GOPATH=/tmp/ssh-manager-gopath
+      export GOTOOLCHAIN=auto
+      export CGO_CFLAGS="-O2 -g"
+      mkdir -p "$GOCACHE" "$GOMODCACHE" "$GOPATH"
+      go -C "${REPO_DIR}/go" build -o /usr/local/bin/ssh-manager ./cmd/ssh-manager
+      chmod 0755 /usr/local/bin/ssh-manager
+      EOF
+      chmod 0755 /usr/local/sbin/ssh-manager-build-local
+
+  - mode: user
+    script: |
+      #!/usr/bin/env bash
+      set -eux -o pipefail
+      cd /
+      sudo /usr/local/sbin/ssh-manager-setup-overlay "$(id -un)" "{{.Param.RepoDir}}"
+      sudo /usr/local/sbin/ssh-manager-build-local "{{.Param.RepoDir}}"
+
+probes:
+  - description: "ssh-manager binary built and Debian OverlayFS mounts active"
+    script: |
+      #!/usr/bin/env bash
+      set -euo pipefail
+      test -x /usr/local/bin/ssh-manager
+      test "$HOME" = "{{.Param.HostHome}}"
+      mountpoint -q "$HOME"
+      mountpoint -q "$HOME/.ssh/ssh-manager"
+      mountpoint -q "{{.Param.RepoDir}}"
+    hint: |
+      Check Lima provisioning logs with: limactl shell ssh-manager-testrun sudo journalctl -n 50

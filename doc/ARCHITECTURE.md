@@ -45,7 +45,7 @@ This document captures the agreed architecture, security model, and four-phase i
 - Keyfile import & deduplication (linking shared keys across connections, passphrase decryption on import, memory zeroization, non-exportable policy).
 - Pluggable `Seal` interface for the Master KEK (strictly isolated—**never reads from or writes to** the user's general macOS Login/iCloud/System keychains or general Linux password stores):
   - **macOS (unsigned/dev & file-based):** Dedicated isolated `ssh-manager.keychain-db` (explicit `kSecUseKeychain` / `kSecMatchSearchList` restricted solely to this keychain, with configurable idle/sleep auto-lock) + Touch ID prompt gate (`LAContext`).
-  - **macOS (signed hardware tier):** Drop-in signed macOS Secure Enclave helper (`.app`) scoped strictly to `ssh-manager`'s own `keychain-access-groups` entitlement — true hardware ECIES wrapping when signed (upgrading seals only re-wraps the tiny KEK/DEK envelopes, never rewriting LMDB data).
+  - **macOS (signed hardware tier):** Drop-in signed macOS Secure Enclave helper (`.app`) scoped strictly to `ssh-manager`'s own `keychain-access-groups` entitlement — exposing a local **`SealService` RPC interface** (`Seal`, `Unseal`, `SignHardwareKey`, `AuthorizeBiometric`) over Unix socket / `vsock` so only a tiny ~200-line Swift helper needs Apple signing entitlements (upgrading seals only re-wraps the tiny KEK/DEK envelopes, never rewriting LMDB data). Inside Linux containers/VMs, the same RPC interface supports either a deterministic mock `SealService` for automated testing or host-bridged signing.
   - **Linux:** Isolated dedicated backends—dedicated `pass` store (`PASSWORD_STORE_DIR`), dedicated Secret Service collection (never `login`), Linux kernel `keyutils` keyring, TPM 2.0 sealed key handle, or scoped external Vault service (e.g., HashiCorp Vault / OpenBao).
   - **Cross-platform hardware:** FIDO2 / WebAuthn CTAP2 `hmac-secret` hardware seal (no Apple signing required).
   - **Fallback:** Argon2id passphrase seal.
@@ -194,3 +194,16 @@ All operations pass through one Go command router:
 - **CLI mode:** `ssh-manager <command> [flags] [args]`
 - **Stdio mode (for Electron GUI & scripting):** `ssh-manager stdio` reads newline-delimited JSON requests (`{"id": "...", "command": ["host", "list"], "flags": {"json": true}, "args": []}`) from `stdin` and emits structured JSON responses (`{"id": "...", "ok": true, "data": ...}`) on `stdout`.
 - Both modes share identical validation, read-direct / ephemeral-writer routing, and error types—no secondary API layer is required.
+
+---
+
+## 7. True-to-Life Disposable Test-Run Sandbox (`sandbox/`)
+
+To validate `ssh-manager` against a real `~/.ssh/config` (and all its `Include`d files and keys) with **zero parameter variance, zero path conversion, and kernel-enforced host safety**:
+
+- Uses **Lima** on **Debian 13** (`sandbox/lima-testrun.yaml` + `sandbox/testrun-lima.sh`, Apple `vz` + `virtiofs` on Apple Silicon).
+- Sets Lima's `user.home` to the **literal host `$HOME` path** (e.g., `/Users/<user>` on macOS, `/home/<user>` on Linux) and overlays the repo at its exact host path—zero symlinks, zero path conversions, zero parameter variance.
+- Mounts host `$HOME` and the repo strictly **read-only (`writable: false`)** at `/mnt/real-home` and `/mnt/real-src`, exposing them solely through **empty in-RAM `tmpfs` OverlayFS layers** (`home-upper`, `src-upper`). Lima's VM SSH key is stored in `/etc/lima-authorized-keys/%u` via `sshd_config.d` so overlaying `$HOME` never breaks `limactl shell` or pollutes `upperdir`.
+- Bind-mounts guest `~/.ssh/ssh-manager` onto an empty native VM `tmpfs` layer so LMDB's writable `mmap`/`flock` avoids `overlayfs` copy-up issues and never sees host production LMDB files.
+- Runs the **exact unmodified `ssh-manager` binary** compiled inside the VM. All writes remain in ephemeral VM RAM, can be inspected via `./sandbox/testrun-lima.sh diff`, reset in ~1s via `reset`, and permanently destroyed via `destroy`. *(Note: inside the Debian Linux VM, macOS Keychain/`Security.framework` is not accessible; `ssh-manager` uses its isolated Linux RAM-backed IPC keystore inside Lima, while macOS Keychain is tested natively via `TestMacOSIsolatedKeychainLifecycle` and—in Phase 2/3—optionally bridged via the `SealService` RPC helper.)*
+
