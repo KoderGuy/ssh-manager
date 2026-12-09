@@ -19,6 +19,8 @@ Tracked during hands-on walkthroughs without interrupting evaluation. Items here
 | **CR-013** | Graph Skeleton DB / Cascading GC | Phase 2–4 (Explore Later) | Captured | Dedicated UUID-only `graph_skeleton` DB with uniform directed rows (`<src_uuid><dst_uuid> -> [optional meta]`; bidirectional = both directions) for sequential scan + concurrent goroutine hydration, exact cascading GC (expiring subject-referenced `audit_log` entries before max TTL), shared-key ref-counting, and Phase 4 GUI graph rendering |
 | **CR-014** | CLI / Tag-Scoped SSH Wrapper | Phase 3 | Captured | `ssh-manager ssh` wrapper command that filters hosts and exposed `ssh-agent` keys by `tags.hierarchy` / `tags.keywords`, launches OpenSSH with a minimal scoped config/agent socket containing only matching connections & keys, and cleans up on exit |
 | **CR-015** | Hardware Vault / Spin-off Project | Future Project (Standalone) + Phase 2/3 `SealService` seam | Captured | Custom hardware key vault (e.g., `nRF54LM20` / `JCOP4` / SE + external zero-trust flash, MagSafe puck or wearable) with opaque rotating multi-algorithm Master KEK wrapping, per-transaction ephemeral PQ transport, TinyML tiered panic/canary mode, and dual-parent black-box "Vault Family" kinship seeding & disarming |
+| **CR-016** | Build / Versioning (Reusable) | Phase 1.1 (Commit 1) & Any Repo | Captured | Reusable, platform-agnostic Makefile SemVer + auto-build-number component (`tools/semver/`, starting at `v0.0.1+<build>`): manual-only monotonic `major`/`minor`/`patch` bumps (no decrement, build resets to `0`), automatic `+1` build increment on each build, integrity/tamper protection against manual edits |
+| **CR-017** | LMDB Storage Sizing & Growth | Phase 1.1 (Schema v2) | Captured | Estimate initial LMDB `mapsize` during `init` at `3×` expected config footprint (sparse/demand-allocated on disk), track live utilization in `state.lmdb`, auto-expand via `SetMapSize` at `>=75%` or `MDB_MAP_FULL` with transparent `MDB_MAP_RESIZED` reader recovery, and support `db compact` (`MDB_CP_COMPACT`) |
 
 ---
 
@@ -170,3 +172,26 @@ Tracked during hands-on walkthroughs without interrupting evaluation. Items here
     - **Kinship-Only Panic Disarming:** Panicked/locked family chips cannot be disarmed by the host OS—only via mutually authenticated physical challenge-response + signed one-time `DISARM` tokens from both Parents (or a configured $M$-of-$N$ family quorum), balancing strict zero-single-point-of-failure security with zero-lockout recovery.
     - **Lineage ("DNA of Trust") Superpowers:** Enables precision blast-radius quarantine across descendants of a suspect ancestor (mirroring **CR-013's `graph_skeleton`**), offline zero-CA mutual trust between never-met family chips, inherited scoped permissions by parent pairing, and generational "hybrid vigor" upgrades (pairing older silicon with newer PQC silicon for seamless hardware migration).
 - **`ssh-manager` Phase 2/3 Seam:** Keep the `SealService` contract and LMDB `identities` schema versioned and opaque (`(wrapped_blob, payload) -> (result, optional_rotated_blob)`) so Apple Secure Enclave, TPM 2.0, FIDO2 keys, and this custom hardware vault are interchangeable backends.
+
+### CR-016 — Reusable Platform-Agnostic Makefile SemVer & Auto-Build-Number (`tools/semver/`)
+- **Goal:** Provide a zero-dependency, POSIX-portable SemVer + build-number manager (`vMAJOR.MINOR.PATCH+BUILD`, starting at `v0.0.1`, `build=0`) that drops cleanly into any project regardless of programming language.
+- **Rules:**
+  - `major`, `minor`, and `patch` are manually triggered via `Makefile` targets (`version-bump-patch`, `version-bump-minor`, `version-bump-major`); **no decrement allowed**.
+  - Incrementing any SemVer component resets lower SemVer components and `build` to `0`.
+  - Every `Makefile` build automatically increments `build` by `+1` within the same SemVer.
+  - Managed state file (`.semver.state`) is **never manually edited** — guarded by an integrity SHA-256 checksum and monotonic verification against git history.
+
+### CR-017 — Dynamic 3× LMDB Capacity Estimation, Online Growth & Compaction
+- **Goal:** Right-size LMDB environments during `init` (`3×` expected footprint of imported SSH configs + indexes/snapshots, page-aligned with a minimum floor) while preserving sparse/on-demand physical disk allocation (`data.mdb` only allocates written pages).
+- **Online Growth & Compaction:**
+  - Record live `mapsize`, `used_bytes`, and `utilization_pct` in `state.lmdb` and surface in `doctor` / `ssh-manager-diag db`.
+  - Automatically grow `mapsize` (`2×`, capped by `domain/storage.max_mapsize_bytes`) when utilization reaches `resize_threshold_pct` (`75%`) or a write hits `MDB_MAP_FULL`; `MDB_RDONLY` readers transparently recover from `MDB_MAP_RESIZED` via `env.SetMapSize(0)`.
+  - Provide `ssh-manager db compact` using `MDB_CP_COMPACT` with atomic verified swap.
+
+---
+
+## `v0.0.2` Release Gate — User Real-World Acceptance Objectives
+Before manually promoting `v0.0.1` → `v0.0.2`, verify the complete rendered `~/.ssh/config` (merging all `Include`d files) against live remotes:
+1. **UAT-01:** Interactive `ssh <host>` terminal sessions succeed across two remotes using **`IdentityFile` only**, **OpenSSH `ssh-agent`**, and **1Password `IdentityAgent`**.
+2. **UAT-02:** A managed SSH tunnel (`LocalForward`) configured in `ssh-manager`'s rendered config forwards a local port to a firewalled remote's `localhost:3306`, allowing a local MariaDB client to connect.
+3. **UAT-03:** Multi-hop **`ForwardAgent`** works cleanly from remote A to remote B using keys loaded in **both** OpenSSH `ssh-agent` and 1Password `IdentityAgent`.
