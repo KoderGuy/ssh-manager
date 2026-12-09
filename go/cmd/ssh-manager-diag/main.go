@@ -312,9 +312,10 @@ func runSnapshots(layout *paths.Layout, argv []string) int {
 	defer st.Close()
 
 	var (
-		initial *engine.InitialBaseline
-		mainS   *engine.Snapshot
-		revS    *engine.Snapshot
+		initial      *engine.InitialBaseline
+		mainS        *engine.Snapshot
+		pendingMap   map[string]string
+		errorsMap    map[string]string
 	)
 	_ = st.View(func(tx *store.ReadTx) error {
 		if raw, err := tx.Get(store.DBConfigSnapshots, []byte("initial_import")); err == nil {
@@ -329,17 +330,22 @@ func runSnapshots(layout *paths.Layout, argv []string) int {
 				mainS = &s
 			}
 		}
-		if raw, err := tx.Get(store.DBConfigSnapshots, []byte("last_rendered_review")); err == nil {
-			var s engine.Snapshot
-			if json.Unmarshal(raw, &s) == nil {
-				revS = &s
-			}
+		if raw, err := tx.Get(store.DBConfigSnapshots, []byte("last_rendered_pending")); err == nil {
+			_ = json.Unmarshal(raw, &pendingMap)
+		}
+		if raw, err := tx.Get(store.DBConfigSnapshots, []byte("last_rendered_errors")); err == nil {
+			_ = json.Unmarshal(raw, &errorsMap)
 		}
 		return nil
 	})
 
 	if *asJSON {
-		out := map[string]any{"initial_import": initial, "last_rendered_main": mainS, "last_rendered_review": revS}
+		out := map[string]any{
+			"initial_import":        initial,
+			"last_rendered_main":    mainS,
+			"last_rendered_pending": pendingMap,
+			"last_rendered_errors":  errorsMap,
+		}
 		enc := json.NewEncoder(os.Stdout)
 		enc.SetEscapeHTML(false)
 		enc.SetIndent("", "  ")
@@ -361,15 +367,21 @@ func runSnapshots(layout *paths.Layout, argv []string) int {
 	}
 
 	fmt.Println("\n=== Last Rendered Snapshots ===")
-	for label, snap := range map[string]*engine.Snapshot{"main": mainS, "review": revS} {
-		if snap == nil {
-			fmt.Printf("  %s: (none)\n", label)
-			continue
+	if mainS == nil {
+		fmt.Println("  main: (none)")
+	} else {
+		fmt.Printf("  main: path=%s bytes=%d sha256=%s... rendered_at=%s\n", mainS.Path, len(mainS.Content), shortHash(mainS.SHA256), mainS.RenderedAt)
+		if *full && mainS.Content != "" {
+			fmt.Printf("    --- content ---\n%s\n    ---------------\n", mainS.Content)
 		}
-		fmt.Printf("  %s: path=%s bytes=%d sha256=%s... rendered_at=%s\n", label, snap.Path, len(snap.Content), shortHash(snap.SHA256), snap.RenderedAt)
-		if *full && snap.Content != "" {
-			fmt.Printf("    --- content ---\n%s\n    ---------------\n", snap.Content)
-		}
+	}
+	fmt.Printf("  conf.pending.d/: %d file(s)\n", len(pendingMap))
+	for name, hash := range pendingMap {
+		fmt.Printf("    - %s (sha256=%s...)\n", name, shortHash(hash))
+	}
+	fmt.Printf("  conf.errors.d/:  %d file(s)\n", len(errorsMap))
+	for name, hash := range errorsMap {
+		fmt.Printf("    - %s (sha256=%s...)\n", name, shortHash(hash))
 	}
 	return 0
 }

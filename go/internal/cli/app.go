@@ -131,24 +131,24 @@ func (a *App) registerCommands() {
 
 	a.Router.Register(&dispatch.CommandDef{
 		Path:    "diff",
-		Summary: "Show on-disk drift in ~/.ssh/config and ~/.ssh/ssh-manager-review.conf against LMDB snapshots",
+		Summary: "Show on-disk drift in ~/.ssh/config, conf.pending.d/, and conf.errors.d/ against LMDB snapshots",
 		Usage:   "ssh-manager diff [--json]",
 		Handler: a.cmdDiff,
 	})
 
 	a.Router.Register(&dispatch.CommandDef{
 		Path:    "sync",
-		Summary: "Reconcile external edits and quarantined review edits, validate with OpenSSH, and re-render",
+		Summary: "Reconcile external edits and conf.pending.d/conf.errors.d edits, validate with OpenSSH, and re-render",
 		Usage:   "ssh-manager sync [--json]",
 		Handler: a.cmdSync,
 	})
 
 	a.Router.Register(&dispatch.CommandDef{
 		Path:    "confirm",
-		Summary: "Confirm pending external config blocks so they promote into ~/.ssh/config",
-		Usage:   "ssh-manager confirm [<id>...] [--all] [--no-render]",
+		Summary: "Explicitly confirm pending config blocks by UUID (or unique short prefix); --all is disabled",
+		Usage:   "ssh-manager confirm <uuid-or-prefix>... [--no-render]",
 		BoolFlags: map[string]bool{
-			"all":       true,
+			"all":       true, // parsed explicitly so we return a clear refusal message (CR-007)
 			"no-render": true,
 		},
 		Handler: a.cmdConfirm,
@@ -359,7 +359,7 @@ func (a *App) cmdImport(ctx context.Context, req *dispatch.Request) *dispatch.Re
 	if summary.Rendered {
 		sb.WriteString(fmt.Sprintf("  Rendered managed config -> %s\n", a.Layout.SSHConfig))
 		if summary.QuarantinedBlocks > 0 {
-			sb.WriteString(fmt.Sprintf("  Quarantined blocks staged -> %s\n", a.Layout.ReviewConfig))
+			sb.WriteString(fmt.Sprintf("  Quarantined blocks staged -> %s/<uuid>.conf\n", a.Layout.ErrorsDir))
 		}
 	}
 	for _, w := range summary.Warnings {
@@ -501,18 +501,22 @@ func (a *App) cmdDiff(_ context.Context, _ *dispatch.Request) *dispatch.Response
 		return dispatch.Fail("DIFF_FAILED", err.Error(), nil)
 	}
 	var sb strings.Builder
-	sb.WriteString(fmt.Sprintf("Main config drifted:   %v\n", rep.MainDrifted))
-	sb.WriteString(fmt.Sprintf("Review file drifted:   %v\n", rep.ReviewDrifted))
-	sb.WriteString(fmt.Sprintf("Pending confirmation:  %d\n", rep.PendingCount))
-	sb.WriteString(fmt.Sprintf("Quarantined blocks:    %d\n", rep.QuarantinedCount))
+	sb.WriteString(fmt.Sprintf("Main config drifted:      %v\n", rep.MainDrifted))
+	sb.WriteString(fmt.Sprintf("conf.pending.d/ drifted:  %v\n", rep.PendingDrifted))
+	sb.WriteString(fmt.Sprintf("conf.errors.d/ drifted:   %v\n", rep.ErrorsDrifted))
+	sb.WriteString(fmt.Sprintf("Pending confirmation:     %d\n", rep.PendingCount))
+	sb.WriteString(fmt.Sprintf("Quarantined blocks:       %d\n", rep.QuarantinedCount))
 	if len(rep.AddedOrChanged) > 0 {
-		sb.WriteString("Added/changed on disk: " + strings.Join(rep.AddedOrChanged, ", ") + "\n")
+		sb.WriteString("Added/changed on disk:    " + strings.Join(rep.AddedOrChanged, ", ") + "\n")
 	}
 	if len(rep.RemovedFromMain) > 0 {
-		sb.WriteString("Removed from disk:     " + strings.Join(rep.RemovedFromMain, ", ") + "\n")
+		sb.WriteString("Removed from disk:        " + strings.Join(rep.RemovedFromMain, ", ") + "\n")
 	}
-	if len(rep.EditedReviewIDs) > 0 {
-		sb.WriteString("Edited review entries: " + strings.Join(rep.EditedReviewIDs, ", ") + "\n")
+	if len(rep.EditedPendingIDs) > 0 {
+		sb.WriteString("Edited pending entries:   " + strings.Join(rep.EditedPendingIDs, ", ") + "\n")
+	}
+	if len(rep.EditedErrorIDs) > 0 {
+		sb.WriteString("Edited error entries:     " + strings.Join(rep.EditedErrorIDs, ", ") + "\n")
 	}
 	return dispatch.OK(rep, sb.String())
 }
@@ -542,16 +546,18 @@ func (a *App) cmdRender(ctx context.Context, _ *dispatch.Request) *dispatch.Resp
 }
 
 func (a *App) cmdConfirm(ctx context.Context, req *dispatch.Request) *dispatch.Response {
+	if req.BoolFlag("all") {
+		return dispatch.Fail("CONFIRM_ALL_DISABLED", "confirm --all is disabled by design (CR-007); review and confirm each pending block explicitly by UUID or unique short prefix", nil)
+	}
+	if len(req.Args) == 0 {
+		return dispatch.Fail("MISSING_ARGUMENT", "specify one or more pending block UUIDs (or unique short prefixes); --all is disabled", nil)
+	}
 	eng, _, err := a.engine()
 	if err != nil {
 		return dispatch.Fail("ENGINE_INIT_FAILED", err.Error(), nil)
 	}
-	all := req.BoolFlag("all")
-	if !all && len(req.Args) == 0 {
-		return dispatch.Fail("MISSING_ARGUMENT", "specify one or more block IDs or pass --all", nil)
-	}
 	renderNow := !req.BoolFlag("no-render")
-	promoted, err := eng.Confirm(ctx, req.Args, all, renderNow)
+	promoted, err := eng.Confirm(ctx, req.Args, renderNow)
 	if err != nil {
 		return dispatch.Fail("CONFIRM_FAILED", err.Error(), nil)
 	}
@@ -635,10 +641,19 @@ func (a *App) cmdDoctor(ctx context.Context, req *dispatch.Request) *dispatch.Re
 		}
 	}
 
-	// 3. OpenSSH verification of current ~/.ssh/config if present.
+	// 3. OpenSSH verification of current ~/.ssh/config + conf.pending.d/*.conf if present.
 	if rawMain, rerr := os.ReadFile(a.Layout.SSHConfig); rerr == nil {
-		rawRev, _ := os.ReadFile(a.Layout.ReviewConfig)
-		if verr := eng.Verifier.VerifyFiles(string(rawMain), string(rawRev), nil); verr != nil {
+		pendingFiles := make(map[string]string)
+		if ents, derr := os.ReadDir(a.Layout.PendingDir); derr == nil {
+			for _, ent := range ents {
+				if !ent.IsDir() && strings.HasSuffix(ent.Name(), ".conf") {
+					if b, berr := os.ReadFile(a.Layout.PendingDir + "/" + ent.Name()); berr == nil {
+						pendingFiles[ent.Name()] = string(b)
+					}
+				}
+			}
+		}
+		if verr := eng.Verifier.VerifyConfig(string(rawMain), pendingFiles, nil); verr != nil {
 			healthy = false
 			report["openssh_ok"] = false
 			report["openssh_error"] = verr.Error()
@@ -827,16 +842,16 @@ func formatSyncSummary(sum *engine.SyncSummary, layout *paths.Layout) string {
 	var sb strings.Builder
 	sb.WriteString(fmt.Sprintf("Synced & rendered %s\n", layout.SSHConfig))
 	if len(sum.NewPending) > 0 {
-		sb.WriteString(fmt.Sprintf("  Staged pending confirmation (%s): %s\n", layout.ReviewConfig, strings.Join(sum.NewPending, ", ")))
+		sb.WriteString(fmt.Sprintf("  Staged pending confirmation (%s/<uuid>.conf): %s\n", layout.PendingDir, strings.Join(sum.NewPending, ", ")))
 	}
 	if len(sum.NewQuarantined) > 0 {
-		sb.WriteString(fmt.Sprintf("  Quarantined invalid/conflicting blocks (%s): %s\n", layout.ReviewConfig, strings.Join(sum.NewQuarantined, ", ")))
+		sb.WriteString(fmt.Sprintf("  Quarantined invalid/conflicting blocks (%s/<uuid>.conf): %s\n", layout.ErrorsDir, strings.Join(sum.NewQuarantined, ", ")))
 	}
 	if len(sum.PromotedFromQuarant) > 0 {
-		sb.WriteString(fmt.Sprintf("  Fixed & promoted from quarantine -> pending: %s\n", strings.Join(sum.PromotedFromQuarant, ", ")))
+		sb.WriteString(fmt.Sprintf("  Fixed & promoted from conf.errors.d -> conf.pending.d: %s\n", strings.Join(sum.PromotedFromQuarant, ", ")))
 	}
 	if len(sum.UpdatedQuarantined) > 0 {
-		sb.WriteString(fmt.Sprintf("  Still invalid (updated # ERROR in %s): %s\n", layout.ReviewConfig, strings.Join(sum.UpdatedQuarantined, ", ")))
+		sb.WriteString(fmt.Sprintf("  Still invalid (updated debug headers in %s/<uuid>.conf): %s\n", layout.ErrorsDir, strings.Join(sum.UpdatedQuarantined, ", ")))
 	}
 	return sb.String()
 }

@@ -19,7 +19,8 @@ var (
 	keyNodesTrailing  = []byte("nodes/trailing_comments")
 	keySnapInitial    = []byte("initial_import")
 	keySnapMain       = []byte("last_rendered_main")
-	keySnapReview     = []byte("last_rendered_review")
+	keySnapPending    = []byte("last_rendered_pending")
+	keySnapErrors     = []byte("last_rendered_errors")
 	prefixNode        = []byte("node/")
 	prefixRetired     = []byte("retired/")
 	prefixHostBinding = []byte("binding/")
@@ -65,7 +66,8 @@ type StoredState struct {
 	TrailingComments []string
 	Initial          *InitialBaseline
 	LastMain         *Snapshot
-	LastReview       *Snapshot
+	LastPending      map[string]string // filename (<uuid>.conf) -> sha256
+	LastErrors       map[string]string // filename (<uuid>.conf) -> sha256
 	NodeSeed         uuid.UUID
 	RetiredIDs       map[string]bool
 	AppConfig        *config.AppConfig
@@ -73,8 +75,10 @@ type StoredState struct {
 
 func (e *Engine) LoadState() (*StoredState, error) {
 	st := &StoredState{
-		RetiredIDs: make(map[string]bool),
-		AppConfig:  config.Defaults(),
+		LastPending: make(map[string]string),
+		LastErrors:  make(map[string]string),
+		RetiredIDs:  make(map[string]bool),
+		AppConfig:   config.Defaults(),
 	}
 	err := e.Coord.Read(func(tx *store.ReadTx) error {
 		if seed, serr := tx.SubDBSeed(store.DBConfigNodes); serr == nil {
@@ -147,10 +151,16 @@ func (e *Engine) LoadState() (*StoredState, error) {
 				st.LastMain = &snap
 			}
 		}
-		if raw, err := tx.Get(store.DBConfigSnapshots, keySnapReview); err == nil {
-			var snap Snapshot
-			if json.Unmarshal(raw, &snap) == nil {
-				st.LastReview = &snap
+		if raw, err := tx.Get(store.DBConfigSnapshots, keySnapPending); err == nil {
+			var m map[string]string
+			if json.Unmarshal(raw, &m) == nil && m != nil {
+				st.LastPending = m
+			}
+		}
+		if raw, err := tx.Get(store.DBConfigSnapshots, keySnapErrors); err == nil {
+			var m map[string]string
+			if json.Unmarshal(raw, &m) == nil && m != nil {
+				st.LastErrors = m
 			}
 		}
 		return nil
@@ -160,7 +170,7 @@ func (e *Engine) LoadState() (*StoredState, error) {
 
 // buildPersistOps produces the atomic TxOp slice replacing config_nodes & host_bindings
 // while preserving any existing immutable initial_import snapshot.
-func buildPersistOps(prev *StoredState, blocks []*sshconfig.Block, trailing []string, mainSnap, reviewSnap *Snapshot, newInitial *InitialBaseline) ([]writer.TxOp, error) {
+func buildPersistOps(prev *StoredState, blocks []*sshconfig.Block, trailing []string, mainSnap *Snapshot, pendingHashes, errorHashes map[string]string, newInitial *InitialBaseline) ([]writer.TxOp, error) {
 	var ops []writer.TxOp
 
 	// Delete removed node & binding keys.
@@ -256,16 +266,28 @@ func buildPersistOps(prev *StoredState, blocks []*sshconfig.Block, trailing []st
 			Value: rawMain,
 		})
 	}
-	if reviewSnap != nil {
-		rawRev, err := json.Marshal(reviewSnap)
+	if pendingHashes != nil {
+		rawPend, err := json.Marshal(pendingHashes)
 		if err != nil {
 			return nil, err
 		}
 		ops = append(ops, writer.TxOp{
 			Type:  writer.OpPut,
 			SubDB: store.DBConfigSnapshots,
-			Key:   keySnapReview,
-			Value: rawRev,
+			Key:   keySnapPending,
+			Value: rawPend,
+		})
+	}
+	if errorHashes != nil {
+		rawErrs, err := json.Marshal(errorHashes)
+		if err != nil {
+			return nil, err
+		}
+		ops = append(ops, writer.TxOp{
+			Type:  writer.OpPut,
+			SubDB: store.DBConfigSnapshots,
+			Key:   keySnapErrors,
+			Value: rawErrs,
 		})
 	}
 

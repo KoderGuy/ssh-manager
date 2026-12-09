@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/ssh-manager/ssh-manager/internal/idgen"
 	"github.com/ssh-manager/ssh-manager/internal/ipckey"
 	"github.com/ssh-manager/ssh-manager/internal/paths"
 	"github.com/ssh-manager/ssh-manager/internal/sshconfig"
@@ -163,8 +164,8 @@ Host broken-box
 		t.Fatalf("expected main drift with 2 added blocks, got %+v", diffRep)
 	}
 
-	// 3. Sync: vscode-box -> pending_confirmation (active in review.conf);
-	//          broken-box -> quarantined (commented out with # ERROR: in review.conf).
+	// 3. Sync: vscode-box -> conf.pending.d/<uuid>.conf (actively included);
+	//          broken-box -> conf.errors.d/<uuid>.conf (NEVER included, commented out + debug headers).
 	sync1, err := eng.Sync(context.Background())
 	if err != nil {
 		t.Fatalf("Sync 1 failed: %v", err)
@@ -172,27 +173,50 @@ Host broken-box
 	if len(sync1.NewPending) != 1 || len(sync1.NewQuarantined) != 1 {
 		t.Fatalf("expected 1 pending & 1 quarantined, got %+v", sync1)
 	}
+	pendingID := sync1.NewPending[0]
+	brokenID := sync1.NewQuarantined[0]
+	if !idgen.IsUUIDv5(pendingID) || !idgen.IsUUIDv5(brokenID) {
+		t.Fatalf("expected UUIDv5 IDs, got pending=%q broken=%q", pendingID, brokenID)
+	}
 
-	reviewText1, err := os.ReadFile(layout.ReviewConfig)
+	pendingPath := filepath.Join(layout.PendingDir, pendingID+".conf")
+	errorPath := filepath.Join(layout.ErrorsDir, brokenID+".conf")
+
+	pendingText, err := os.ReadFile(pendingPath)
 	if err != nil {
-		t.Fatalf("read review.conf: %v", err)
+		t.Fatalf("read conf.pending.d/%s.conf: %v", pendingID, err)
 	}
-	if !strings.Contains(string(reviewText1), "Host vscode-box") {
-		t.Fatalf("expected active Host vscode-box in review.conf:\n%s", reviewText1)
+	if !strings.Contains(string(pendingText), "Host vscode-box") {
+		t.Fatalf("expected active Host vscode-box in pending file:\n%s", pendingText)
 	}
-	if !strings.Contains(string(reviewText1), "# ERROR:") || !strings.Contains(string(reviewText1), "# Host broken-box") {
-		t.Fatalf("expected commented-out Host broken-box with # ERROR: in review.conf:\n%s", reviewText1)
+	errorText1, err := os.ReadFile(errorPath)
+	if err != nil {
+		t.Fatalf("read conf.errors.d/%s.conf: %v", brokenID, err)
+	}
+	for _, wantHdr := range []string{"# TIMESTAMP:", "# BLOCK_UUID:", "# CODE:", "# ERROR:", "# SOURCE:", "# Host broken-box"} {
+		if !strings.Contains(string(errorText1), wantHdr) {
+			t.Fatalf("expected %q in conf.errors.d file:\n%s", wantHdr, errorText1)
+		}
 	}
 
-	// Verify real OpenSSH resolves vscode-box via ~/.ssh/config -> Include ssh-manager-review.conf!
+	// Verify ~/.ssh/config includes conf.pending.d/*.conf and NEVER includes conf.errors.d!
+	mainAfterSync1, _ := os.ReadFile(layout.SSHConfig)
+	if !strings.Contains(string(mainAfterSync1), "conf.pending.d/*.conf") {
+		t.Fatalf("expected Include conf.pending.d/*.conf in main config:\n%s", mainAfterSync1)
+	}
+	if strings.Contains(string(mainAfterSync1), "conf.errors.d") {
+		t.Fatalf("conf.errors.d must NEVER be included in ~/.ssh/config:\n%s", mainAfterSync1)
+	}
+
+	// Verify real OpenSSH resolves vscode-box via ~/.ssh/config -> Include conf.pending.d/*.conf!
 	out, err := exec.Command("ssh", "-F", layout.SSHConfig, "-G", "vscode-box").CombinedOutput()
 	if err != nil || !strings.Contains(string(out), "hostname 10.99.0.1") {
 		t.Fatalf("real OpenSSH failed to resolve pending vscode-box: err=%v out=%s", err, out)
 	}
 
-	// 4. Edit quarantined broken-box in place to ANOTHER invalid port (99999) -> must stay quarantined with updated error!
-	editedStillBroken := strings.ReplaceAll(string(reviewText1), "Port not-a-number", "Port 99999")
-	if err := os.WriteFile(layout.ReviewConfig, []byte(editedStillBroken), 0o600); err != nil {
+	// 4. Edit quarantined broken-box in conf.errors.d/<uuid>.conf to ANOTHER invalid port (99999) -> stays quarantined!
+	editedStillBroken := strings.ReplaceAll(string(errorText1), "Port not-a-number", "Port 99999")
+	if err := os.WriteFile(errorPath, []byte(editedStillBroken), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	sync2, err := eng.Sync(context.Background())
@@ -202,14 +226,15 @@ Host broken-box
 	if len(sync2.UpdatedQuarantined) != 1 || len(sync2.PromotedFromQuarant) != 0 {
 		t.Fatalf("expected quarantined error updated (not promoted), got %+v", sync2)
 	}
-	reviewText2, _ := os.ReadFile(layout.ReviewConfig)
-	if !strings.Contains(string(reviewText2), "99999") || !strings.Contains(string(reviewText2), "# Host broken-box") {
-		t.Fatalf("expected updated # ERROR mentioning 99999:\n%s", reviewText2)
+	errorText2, _ := os.ReadFile(errorPath)
+	if !strings.Contains(string(errorText2), "99999") || !strings.Contains(string(errorText2), "# Host broken-box") {
+		t.Fatalf("expected updated # ERROR mentioning 99999:\n%s", errorText2)
 	}
 
-	// 5. Fix quarantined broken-box in place to Port 2222 -> Sync must promote it to pending_confirmation!
-	editedFixed := strings.ReplaceAll(string(reviewText2), "Port 99999", "Port 2222")
-	if err := os.WriteFile(layout.ReviewConfig, []byte(editedFixed), 0o600); err != nil {
+	// 5. Fix quarantined broken-box in place to Port 2222 -> Sync must promote it to conf.pending.d/<uuid>.conf
+	//    and remove conf.errors.d/<uuid>.conf!
+	editedFixed := strings.ReplaceAll(string(errorText2), "Port 99999", "Port 2222")
+	if err := os.WriteFile(errorPath, []byte(editedFixed), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	sync3, err := eng.Sync(context.Background())
@@ -219,12 +244,18 @@ Host broken-box
 	if len(sync3.PromotedFromQuarant) != 1 {
 		t.Fatalf("expected broken-box promoted from quarantine, got %+v", sync3)
 	}
+	if _, err := os.Stat(errorPath); !os.IsNotExist(err) {
+		t.Fatalf("expected conf.errors.d/%s.conf removed after promotion", brokenID)
+	}
+	if _, err := os.Stat(filepath.Join(layout.PendingDir, brokenID+".conf")); err != nil {
+		t.Fatalf("expected promoted block in conf.pending.d/%s.conf: %v", brokenID, err)
+	}
 
-	// 6. Confirm all pending blocks and render -> both vscode-box and broken-box move into ~/.ssh/config,
-	//    and ssh-manager-review.conf is cleaned up!
-	confirmed, err := eng.Confirm(context.Background(), nil, true, true)
+	// 6. Confirm both pending blocks explicitly using short UUID prefixes -> both move into ~/.ssh/config,
+	//    conf.pending.d/ is emptied, and Include line is omitted!
+	confirmed, err := eng.Confirm(context.Background(), []string{idgen.ShortPrefix(pendingID), idgen.ShortPrefix(brokenID)}, true)
 	if err != nil {
-		t.Fatalf("Confirm --all failed: %v", err)
+		t.Fatalf("Confirm by short prefix failed: %v", err)
 	}
 	if len(confirmed) != 2 {
 		t.Fatalf("expected 2 confirmed blocks, got %v", confirmed)
@@ -233,8 +264,11 @@ Host broken-box
 	if !strings.Contains(string(finalMain), "Host vscode-box") || !strings.Contains(string(finalMain), "Host broken-box") {
 		t.Fatalf("expected confirmed hosts promoted into main config:\n%s", finalMain)
 	}
-	if _, err := os.Stat(layout.ReviewConfig); !os.IsNotExist(err) {
-		t.Fatalf("expected empty review.conf removed after all items confirmed")
+	if strings.Contains(string(finalMain), "conf.pending.d/*.conf") {
+		t.Fatalf("expected Include conf.pending.d/*.conf omitted when 0 pending blocks remain:\n%s", finalMain)
+	}
+	if rem := readConfDir(layout.PendingDir); len(rem) != 0 {
+		t.Fatalf("expected conf.pending.d empty after confirming all pending blocks, found %v", rem)
 	}
 
 	// Verify real OpenSSH resolves broken-box on port 2222 AND prod-api AND 1Password Host *!

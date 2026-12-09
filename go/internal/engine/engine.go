@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -15,12 +16,13 @@ import (
 	"github.com/ssh-manager/ssh-manager/internal/idgen"
 	"github.com/ssh-manager/ssh-manager/internal/paths"
 	"github.com/ssh-manager/ssh-manager/internal/sshconfig"
+	"github.com/ssh-manager/ssh-manager/internal/statekv"
 	"github.com/ssh-manager/ssh-manager/internal/store"
 	"github.com/ssh-manager/ssh-manager/internal/writer"
 )
 
-// Engine orchestrates Phase 1 config import, diff/reconciliation, OpenSSH validation,
-// staging/quarantine review rendering, confirmation, backups, and rollback.
+// Engine orchestrates Schema v2 config import, diff/reconciliation, OpenSSH validation,
+// per-block conf.pending.d / conf.errors.d staging, batched confirmations, backups, and rollback.
 type Engine struct {
 	Layout   *paths.Layout
 	Coord    *writer.Coordinator
@@ -38,37 +40,52 @@ func New(layout *paths.Layout, coord *writer.Coordinator) *Engine {
 
 // ImportSummary summarizes a recursive import operation.
 type ImportSummary struct {
-	TotalBlocks          int               `json:"total_blocks"`
-	ActiveBlocks         int               `json:"active_blocks"`
-	QuarantinedBlocks    int               `json:"quarantined_blocks"`
-	CapturedBaseline     bool              `json:"captured_initial_baseline"`
-	OriginalFilesCount   int               `json:"original_files_count"`
-	Warnings             []sshconfig.Issue `json:"warnings,omitempty"`
-	Errors               []sshconfig.Issue `json:"errors,omitempty"`
-	Rendered             bool              `json:"rendered"`
+	TotalBlocks        int               `json:"total_blocks"`
+	ActiveBlocks       int               `json:"active_blocks"`
+	QuarantinedBlocks  int               `json:"quarantined_blocks"`
+	CapturedBaseline   bool              `json:"captured_initial_baseline"`
+	OriginalFilesCount int               `json:"original_files_count"`
+	Warnings           []sshconfig.Issue `json:"warnings,omitempty"`
+	Errors             []sshconfig.Issue `json:"errors,omitempty"`
+	Rendered           bool              `json:"rendered"`
 }
 
 // SyncSummary summarizes external diff reconciliation & staging/quarantine updates.
 type SyncSummary struct {
-	MainDrifted          bool              `json:"main_drifted"`
-	ReviewDrifted        bool              `json:"review_drifted"`
-	NewPending           []string          `json:"new_pending,omitempty"`
-	NewQuarantined       []string          `json:"new_quarantined,omitempty"`
-	PromotedFromQuarant  []string          `json:"promoted_from_quarantine,omitempty"`
-	UpdatedQuarantined   []string          `json:"updated_quarantined,omitempty"`
-	Warnings             []sshconfig.Issue `json:"warnings,omitempty"`
-	Rendered             bool              `json:"rendered"`
+	MainDrifted         bool              `json:"main_drifted"`
+	PendingDrifted      bool              `json:"pending_drifted"`
+	ErrorsDrifted       bool              `json:"errors_drifted"`
+	NewPending          []string          `json:"new_pending,omitempty"`
+	NewQuarantined      []string          `json:"new_quarantined,omitempty"`
+	PromotedFromQuarant []string          `json:"promoted_from_quarantine,omitempty"`
+	UpdatedQuarantined  []string          `json:"updated_quarantined,omitempty"`
+	Warnings            []sshconfig.Issue `json:"warnings,omitempty"`
+	Rendered            bool              `json:"rendered"`
 }
 
 // DiffReport describes on-disk drift vs. stored LMDB snapshots without modifying files.
 type DiffReport struct {
-	MainDrifted       bool     `json:"main_drifted"`
-	ReviewDrifted     bool     `json:"review_drifted"`
-	AddedOrChanged    []string `json:"added_or_changed_in_main,omitempty"`
-	RemovedFromMain   []string `json:"removed_from_main,omitempty"`
-	EditedReviewIDs   []string `json:"edited_review_ids,omitempty"`
-	PendingCount      int      `json:"pending_count"`
-	QuarantinedCount  int      `json:"quarantined_count"`
+	MainDrifted      bool     `json:"main_drifted"`
+	PendingDrifted   bool     `json:"pending_drifted"`
+	ErrorsDrifted    bool     `json:"errors_drifted"`
+	AddedOrChanged   []string `json:"added_or_changed_in_main,omitempty"`
+	RemovedFromMain  []string `json:"removed_from_main,omitempty"`
+	EditedPendingIDs []string `json:"edited_pending_ids,omitempty"`
+	EditedErrorIDs   []string `json:"edited_error_ids,omitempty"`
+	PendingCount     int      `json:"pending_count"`
+	QuarantinedCount int      `json:"quarantined_count"`
+}
+
+// candidateValidation captures structured error metadata when validating a block.
+type candidateValidation struct {
+	Code          string
+	Message       string
+	OpenSSHOutput string
+	Suggestion    string
+}
+
+func (cv candidateValidation) hasError() bool {
+	return cv.Message != ""
 }
 
 // Import recursively imports ~/.ssh/config + all Include files, captures an immutable
@@ -83,11 +100,23 @@ func (e *Engine) Import(ctx context.Context, strategy sshconfig.ConflictStrategy
 		return nil, fmt.Errorf("load existing state: %w", err)
 	}
 
+	// Skip any files inside our managed conf.pending.d / conf.errors.d directories so we don't double-import.
+	var skipPaths []string
+	for _, dir := range []string{e.Layout.PendingDir, e.Layout.ErrorsDir} {
+		if ents, rerr := os.ReadDir(dir); rerr == nil {
+			for _, ent := range ents {
+				if strings.HasSuffix(ent.Name(), ".conf") {
+					skipPaths = append(skipPaths, filepath.Join(dir, ent.Name()))
+				}
+			}
+		}
+	}
+
 	impRes, err := sshconfig.ImportRecursive(sshconfig.ImportOptions{
 		HomeDir:        e.Layout.HomeDir,
 		SSHDir:         e.Layout.SSHDir,
 		RootConfigPath: e.Layout.SSHConfig,
-		SkipPaths:      []string{e.Layout.ReviewConfig},
+		SkipPaths:      skipPaths,
 	})
 	if err != nil {
 		return nil, fmt.Errorf("recursive import: %w", err)
@@ -116,7 +145,6 @@ func (e *Engine) Import(ctx context.Context, strategy sshconfig.ConflictStrategy
 	// Assign permanent, never-recycled UUIDv5 IDs seeded by vault.lmdb's config_nodes namespace.
 	assignSeededBlockIDs(prevState, blocks)
 
-	// Validate each active block individually; quarantine invalid blocks rather than failing silently.
 	summary := &ImportSummary{
 		CapturedBaseline:   capturedInitial,
 		OriginalFilesCount: len(impRes.OriginalFiles),
@@ -124,12 +152,12 @@ func (e *Engine) Import(ctx context.Context, strategy sshconfig.ConflictStrategy
 	}
 
 	allIssues := sshconfig.ValidateBlocks(blocks, e.Layout.HomeDir, e.Layout.SSHDir)
-	blockErrors := make(map[string][]string)
+	blockErrors := make(map[string][]sshconfig.Issue)
 	for _, iss := range allIssues {
 		if iss.Severity == "error" {
 			summary.Errors = append(summary.Errors, iss)
 			if iss.BlockID != "" {
-				blockErrors[iss.BlockID] = append(blockErrors[iss.BlockID], iss.Message)
+				blockErrors[iss.BlockID] = append(blockErrors[iss.BlockID], iss)
 			}
 		} else {
 			summary.Warnings = append(summary.Warnings, iss)
@@ -138,18 +166,33 @@ func (e *Engine) Import(ctx context.Context, strategy sshconfig.ConflictStrategy
 
 	for _, b := range blocks {
 		if b.Status == sshconfig.StatusQuarantined {
+			if b.ErrorCode == "" {
+				b.ErrorCode = "DUPLICATE_HOST_CONFLICT"
+			}
 			summary.QuarantinedBlocks++
 			continue
 		}
 		if errs := blockErrors[b.ID]; len(errs) > 0 {
+			var msgs []string
+			for _, iss := range errs {
+				msgs = append(msgs, iss.Message)
+				if b.ErrorCode == "" && iss.Code != "" {
+					b.ErrorCode = iss.Code
+				}
+			}
 			b.Status = sshconfig.StatusQuarantined
-			b.ErrorMessage = strings.Join(errs, "; ")
+			b.ErrorMessage = strings.Join(msgs, "; ")
+			if verr := e.Verifier.VerifySingleBlock(b); verr != nil {
+				b.OpenSSHOutput = verr.Error()
+			}
 			summary.QuarantinedBlocks++
 			continue
 		}
 		if verr := e.Verifier.VerifySingleBlock(b); verr != nil {
 			b.Status = sshconfig.StatusQuarantined
+			b.ErrorCode = "OPENSSH_VERIFY_ERROR"
 			b.ErrorMessage = verr.Error()
+			b.OpenSSHOutput = verr.Error()
 			summary.Errors = append(summary.Errors, sshconfig.Issue{
 				Severity:    "error",
 				Code:        "OPENSSH_VERIFY_ERROR",
@@ -173,7 +216,6 @@ func (e *Engine) Import(ctx context.Context, strategy sshconfig.ConflictStrategy
 		return summary, nil
 	}
 
-	// Persist imported state without modifying ~/.ssh/config yet; snapshot current on-disk config.
 	var mainSnap *Snapshot
 	if raw, rerr := os.ReadFile(e.Layout.SSHConfig); rerr == nil {
 		s := string(raw)
@@ -185,7 +227,7 @@ func (e *Engine) Import(ctx context.Context, strategy sshconfig.ConflictStrategy
 		}
 	}
 
-	ops, err := buildPersistOps(prevState, blocks, impRes.TrailingComments, mainSnap, prevState.LastReview, newInitial)
+	ops, err := buildPersistOps(prevState, blocks, impRes.TrailingComments, mainSnap, prevState.LastPending, prevState.LastErrors, newInitial)
 	if err != nil {
 		return nil, err
 	}
@@ -194,13 +236,17 @@ func (e *Engine) Import(ctx context.Context, strategy sshconfig.ConflictStrategy
 		AuditAction: "import",
 		AuditDetail: fmt.Sprintf("imported %d blocks (%d active, %d quarantined)", summary.TotalBlocks, summary.ActiveBlocks, summary.QuarantinedBlocks),
 	})
-	if err := e.Coord.Commit(ctx, writer.TxBatch{Ops: ops}); err != nil {
+	statePuts := map[string]string{
+		statekv.KeyStagingPendingCount: "0",
+		statekv.KeyStagingErrorCount:   strconv.Itoa(summary.QuarantinedBlocks),
+	}
+	if err := e.Coord.Commit(ctx, writer.TxBatch{Ops: ops, StatePuts: statePuts}); err != nil {
 		return nil, err
 	}
 	return summary, nil
 }
 
-// Diff compares on-disk ~/.ssh/config and ~/.ssh/ssh-manager-review.conf against LMDB snapshots.
+// Diff compares on-disk ~/.ssh/config, conf.pending.d/, and conf.errors.d/ against LMDB snapshots.
 func (e *Engine) Diff() (*DiffReport, error) {
 	st, err := e.LoadState()
 	if err != nil {
@@ -229,7 +275,7 @@ func (e *Engine) Diff() (*DiffReport, error) {
 		if perr == nil {
 			seenSigs := make(map[string]bool)
 			for _, db := range doc.Blocks {
-				if isManagedReviewInclude(db) {
+				if isManagedPendingInclude(db) {
 					continue
 				}
 				stripManagedBanner(db)
@@ -247,29 +293,28 @@ func (e *Engine) Diff() (*DiffReport, error) {
 		}
 	}
 
-	diskReview, _ := readFileString(e.Layout.ReviewConfig)
-	expectedReviewHash := ""
-	if st.LastReview != nil {
-		expectedReviewHash = st.LastReview.SHA256
-	}
-	if diskReview != "" && sshconfig.ContentHash(diskReview) != expectedReviewHash {
-		rep.ReviewDrifted = true
-		entries := ParseReviewFile(diskReview)
-		for _, ent := range entries {
-			if ent.ID != "" {
-				rep.EditedReviewIDs = append(rep.EditedReviewIDs, ent.ID)
-			} else if ent.Kind == "freeform" {
-				rep.EditedReviewIDs = append(rep.EditedReviewIDs, "(freeform)")
-			}
+	for name, content := range readConfDir(e.Layout.PendingDir) {
+		if sshconfig.ContentHash(content) != st.LastPending[name] {
+			rep.PendingDrifted = true
+			rep.EditedPendingIDs = append(rep.EditedPendingIDs, blockIDFromConfFilename(name))
 		}
 	}
+	sort.Strings(rep.EditedPendingIDs)
+
+	for name, content := range readConfDir(e.Layout.ErrorsDir) {
+		if sshconfig.ContentHash(content) != st.LastErrors[name] {
+			rep.ErrorsDrifted = true
+			rep.EditedErrorIDs = append(rep.EditedErrorIDs, blockIDFromConfFilename(name))
+		}
+	}
+	sort.Strings(rep.EditedErrorIDs)
 
 	return rep, nil
 }
 
 // Sync reconciles external edits in ~/.ssh/config and user edits inside
-// ~/.ssh/ssh-manager-review.conf (including in-place edits to quarantined blocks),
-// validates all changes, updates staging/quarantine, and atomically re-renders.
+// conf.pending.d/<uuid>.conf and conf.errors.d/<uuid>.conf, validates all changes,
+// updates staging/quarantine directories, and atomically re-renders.
 func (e *Engine) Sync(ctx context.Context) (*SyncSummary, error) {
 	st, err := e.LoadState()
 	if err != nil {
@@ -288,105 +333,139 @@ func (e *Engine) Sync(ctx context.Context) (*SyncSummary, error) {
 		blockByID[cp.ID] = cp
 	}
 
-	// Step 1: Check for edits inside ~/.ssh/ssh-manager-review.conf (quarantined/pending edits).
-	diskReview, reviewExists := readFileString(e.Layout.ReviewConfig)
-	expectedReviewHash := ""
-	if st.LastReview != nil {
-		expectedReviewHash = st.LastReview.SHA256
-	}
-	if reviewExists && sshconfig.ContentHash(diskReview) != expectedReviewHash {
-		summary.ReviewDrifted = true
-		entries := ParseReviewFile(diskReview)
-		for _, ent := range entries {
-			switch ent.Kind {
-			case "quarantine":
-				existing, ok := blockByID[ent.ID]
-				if !ok {
-					continue
-				}
-				parsedDoc, perr := sshconfig.Parse(e.Layout.ReviewConfig, ent.Uncommented)
-				if perr != nil || len(parsedDoc.Blocks) == 0 {
-					existing.ErrorMessage = "could not parse edited quarantine block; ensure a valid Host/Match header and directives are present"
-					summary.UpdatedQuarantined = append(summary.UpdatedQuarantined, existing.ID)
-					continue
-				}
-				candidate := parsedDoc.Blocks[0]
-				candidate.ID = existing.ID
-				candidate.SourceFile = existing.SourceFile
-				candidate.Status = sshconfig.StatusPendingConfirmation
+	// Step 1a: Reconcile edits inside conf.errors.d/*.conf (in-place quarantine fixes).
+	errorFiles := readConfDir(e.Layout.ErrorsDir)
+	for _, name := range sortedKeys(errorFiles) {
+		content := errorFiles[name]
+		if sshconfig.ContentHash(content) == st.LastErrors[name] {
+			continue
+		}
+		summary.ErrorsDrifted = true
+		id := blockIDFromConfFilename(name)
+		uncommented, wasCommented := ParseErrorBlockFile(content)
+		filePath := filepath.Join(e.Layout.ErrorsDir, name)
 
-				// Only re-validate if content actually changed or user uncommented it.
-				if candidate.CanonicalSignature() == existing.CanonicalSignature() && ent.WasCommented {
-					continue
-				}
-
-				if errMsg := e.validateCandidate(candidate, blocks, existing.ID); errMsg != "" {
-					// Still broken: keep quarantined with updated error description and user's edited lines!
-					candidate.Status = sshconfig.StatusQuarantined
-					candidate.ErrorMessage = errMsg
-					replaceBlockByID(blocks, existing.ID, candidate)
-					blockByID[existing.ID] = candidate
-					summary.UpdatedQuarantined = append(summary.UpdatedQuarantined, existing.ID)
+		existing, ok := blockByID[id]
+		if !ok {
+			// New freeform file dropped into conf.errors.d; parse and assign a seeded UUIDv5.
+			parsedDoc, perr := sshconfig.Parse(filePath, uncommented)
+			if perr != nil {
+				continue
+			}
+			for _, cand := range parsedDoc.Blocks {
+				cand.ID = nextSeededBlockID(st.NodeSeed, cand, blocks, st.RetiredIDs)
+				cand.SourceFile = filePath
+				cv := e.validateCandidate(cand, blocks, "")
+				if cv.hasError() {
+					applyValidationError(cand, cv)
+					blocks = append(blocks, cand)
+					blockByID[cand.ID] = cand
+					summary.NewQuarantined = append(summary.NewQuarantined, cand.ID)
 				} else {
-					// Fixed! Promote from quarantined -> pending_confirmation!
-					candidate.Status = sshconfig.StatusPendingConfirmation
-					candidate.ErrorMessage = ""
-					replaceBlockByID(blocks, existing.ID, candidate)
-					blockByID[existing.ID] = candidate
-					summary.PromotedFromQuarant = append(summary.PromotedFromQuarant, existing.ID)
-				}
-
-			case "pending":
-				existing, ok := blockByID[ent.ID]
-				if !ok {
-					continue
-				}
-				parsedDoc, perr := sshconfig.Parse(e.Layout.ReviewConfig, ent.Uncommented)
-				if perr != nil || len(parsedDoc.Blocks) == 0 {
-					existing.Status = sshconfig.StatusQuarantined
-					existing.ErrorMessage = "edited pending block is empty or unparseable"
-					summary.NewQuarantined = append(summary.NewQuarantined, existing.ID)
-					continue
-				}
-				candidate := parsedDoc.Blocks[0]
-				candidate.ID = existing.ID
-				candidate.SourceFile = existing.SourceFile
-				if candidate.CanonicalSignature() == existing.CanonicalSignature() {
-					continue
-				}
-				if errMsg := e.validateCandidate(candidate, blocks, existing.ID); errMsg != "" {
-					candidate.Status = sshconfig.StatusQuarantined
-					candidate.ErrorMessage = errMsg
-					replaceBlockByID(blocks, existing.ID, candidate)
-					blockByID[existing.ID] = candidate
-					summary.NewQuarantined = append(summary.NewQuarantined, existing.ID)
-				} else {
-					candidate.Status = sshconfig.StatusPendingConfirmation
-					candidate.ErrorMessage = ""
-					replaceBlockByID(blocks, existing.ID, candidate)
-					blockByID[existing.ID] = candidate
-				}
-
-			case "freeform":
-				parsedDoc, perr := sshconfig.Parse(e.Layout.ReviewConfig, ent.Uncommented)
-				if perr != nil {
-					continue
-				}
-				for _, cand := range parsedDoc.Blocks {
-					cand.ID = nextSeededBlockID(st.NodeSeed, cand, blocks, st.RetiredIDs)
-					cand.SourceFile = e.Layout.ReviewConfig
-					if errMsg := e.validateCandidate(cand, blocks, ""); errMsg != "" {
-						cand.Status = sshconfig.StatusQuarantined
-						cand.ErrorMessage = errMsg
-						blocks = append(blocks, cand)
-						summary.NewQuarantined = append(summary.NewQuarantined, cand.ID)
-					} else {
-						cand.Status = sshconfig.StatusPendingConfirmation
-						blocks = append(blocks, cand)
-						summary.NewPending = append(summary.NewPending, cand.ID)
-					}
+					clearValidationError(cand)
+					cand.Status = sshconfig.StatusPendingConfirmation
+					blocks = append(blocks, cand)
+					blockByID[cand.ID] = cand
+					summary.NewPending = append(summary.NewPending, cand.ID)
 				}
 			}
+			continue
+		}
+
+		parsedDoc, perr := sshconfig.Parse(filePath, uncommented)
+		if perr != nil || len(parsedDoc.Blocks) == 0 {
+			existing.ErrorCode = "PARSE_ERROR"
+			existing.ErrorMessage = "could not parse edited error block; ensure a valid Host/Match header and directives are present"
+			summary.UpdatedQuarantined = append(summary.UpdatedQuarantined, existing.ID)
+			continue
+		}
+		candidate := parsedDoc.Blocks[0]
+		candidate.ID = existing.ID
+		candidate.SourceFile = existing.SourceFile
+		candidate.Tags = append([]string(nil), existing.Tags...)
+
+		if candidate.CanonicalSignature() == existing.CanonicalSignature() && wasCommented {
+			continue
+		}
+		cv := e.validateCandidate(candidate, blocks, existing.ID)
+		if cv.hasError() {
+			applyValidationError(candidate, cv)
+			replaceBlockByID(blocks, existing.ID, candidate)
+			blockByID[existing.ID] = candidate
+			summary.UpdatedQuarantined = append(summary.UpdatedQuarantined, existing.ID)
+		} else {
+			clearValidationError(candidate)
+			candidate.Status = sshconfig.StatusPendingConfirmation
+			replaceBlockByID(blocks, existing.ID, candidate)
+			blockByID[existing.ID] = candidate
+			summary.PromotedFromQuarant = append(summary.PromotedFromQuarant, existing.ID)
+		}
+	}
+
+	// Step 1b: Reconcile edits inside conf.pending.d/*.conf.
+	pendingFiles := readConfDir(e.Layout.PendingDir)
+	for _, name := range sortedKeys(pendingFiles) {
+		content := pendingFiles[name]
+		if sshconfig.ContentHash(content) == st.LastPending[name] {
+			continue
+		}
+		summary.PendingDrifted = true
+		id := blockIDFromConfFilename(name)
+		rawBody := ParsePendingBlockFile(content)
+		filePath := filepath.Join(e.Layout.PendingDir, name)
+
+		existing, ok := blockByID[id]
+		if !ok {
+			parsedDoc, perr := sshconfig.Parse(filePath, rawBody)
+			if perr != nil {
+				continue
+			}
+			for _, cand := range parsedDoc.Blocks {
+				cand.ID = nextSeededBlockID(st.NodeSeed, cand, blocks, st.RetiredIDs)
+				cand.SourceFile = filePath
+				cv := e.validateCandidate(cand, blocks, "")
+				if cv.hasError() {
+					applyValidationError(cand, cv)
+					blocks = append(blocks, cand)
+					blockByID[cand.ID] = cand
+					summary.NewQuarantined = append(summary.NewQuarantined, cand.ID)
+				} else {
+					clearValidationError(cand)
+					cand.Status = sshconfig.StatusPendingConfirmation
+					blocks = append(blocks, cand)
+					blockByID[cand.ID] = cand
+					summary.NewPending = append(summary.NewPending, cand.ID)
+				}
+			}
+			continue
+		}
+
+		parsedDoc, perr := sshconfig.Parse(filePath, rawBody)
+		if perr != nil || len(parsedDoc.Blocks) == 0 {
+			existing.Status = sshconfig.StatusQuarantined
+			existing.ErrorCode = "PARSE_ERROR"
+			existing.ErrorMessage = "edited pending block is empty or unparseable"
+			summary.NewQuarantined = append(summary.NewQuarantined, existing.ID)
+			continue
+		}
+		candidate := parsedDoc.Blocks[0]
+		candidate.ID = existing.ID
+		candidate.SourceFile = existing.SourceFile
+		candidate.Tags = append([]string(nil), existing.Tags...)
+		if candidate.CanonicalSignature() == existing.CanonicalSignature() {
+			continue
+		}
+		cv := e.validateCandidate(candidate, blocks, existing.ID)
+		if cv.hasError() {
+			applyValidationError(candidate, cv)
+			replaceBlockByID(blocks, existing.ID, candidate)
+			blockByID[existing.ID] = candidate
+			summary.NewQuarantined = append(summary.NewQuarantined, existing.ID)
+		} else {
+			clearValidationError(candidate)
+			candidate.Status = sshconfig.StatusPendingConfirmation
+			replaceBlockByID(blocks, existing.ID, candidate)
+			blockByID[existing.ID] = candidate
 		}
 	}
 
@@ -407,7 +486,7 @@ func (e *Engine) Sync(ctx context.Context) (*SyncSummary, error) {
 		}
 
 		for _, db := range diskDoc.Blocks {
-			if isManagedReviewInclude(db) {
+			if isManagedPendingInclude(db) {
 				continue
 			}
 			stripManagedBanner(db)
@@ -415,27 +494,29 @@ func (e *Engine) Sync(ctx context.Context) (*SyncSummary, error) {
 				continue
 			}
 
-			// New or externally edited block detected!
 			cand := db.Clone()
 			cand.ID = nextSeededBlockID(st.NodeSeed, cand, blocks, st.RetiredIDs)
 			cand.SourceFile = e.Layout.SSHConfig
 
-			if errMsg := e.validateCandidate(cand, blocks, ""); errMsg != "" {
-				cand.Status = sshconfig.StatusQuarantined
-				cand.ErrorMessage = errMsg
+			cv := e.validateCandidate(cand, blocks, "")
+			if cv.hasError() {
+				applyValidationError(cand, cv)
 				blocks = append(blocks, cand)
+				blockByID[cand.ID] = cand
 				summary.NewQuarantined = append(summary.NewQuarantined, cand.ID)
 			} else {
+				clearValidationError(cand)
 				cand.Status = sshconfig.StatusPendingConfirmation
 				blocks = append(blocks, cand)
+				blockByID[cand.ID] = cand
 				summary.NewPending = append(summary.NewPending, cand.ID)
 			}
 		}
 	}
 
-	// Step 3: Re-render ~/.ssh/config + ~/.ssh/ssh-manager-review.conf atomically and commit.
-	detail := fmt.Sprintf("sync: main_drifted=%v review_drifted=%v pending=%d quarantined=%d promoted=%d",
-		summary.MainDrifted, summary.ReviewDrifted, len(summary.NewPending), len(summary.NewQuarantined), len(summary.PromotedFromQuarant))
+	// Step 3: Re-render ~/.ssh/config + conf.pending.d/ + conf.errors.d/ atomically and commit.
+	detail := fmt.Sprintf("sync: main_drifted=%v pending_drifted=%v errors_drifted=%v pending=%d quarantined=%d promoted=%d",
+		summary.MainDrifted, summary.PendingDrifted, summary.ErrorsDrifted, len(summary.NewPending), len(summary.NewQuarantined), len(summary.PromotedFromQuarant))
 	if err := e.renderAndCommit(ctx, st, blocks, st.TrailingComments, nil, "sync_and_render", detail); err != nil {
 		return nil, err
 	}
@@ -443,15 +524,17 @@ func (e *Engine) Sync(ctx context.Context) (*SyncSummary, error) {
 	return summary, nil
 }
 
-// Confirm promotes pending_confirmation blocks to active status so the next render
-// writes them into the main ~/.ssh/config. If renderNow is true, it renders immediately.
-func (e *Engine) Confirm(ctx context.Context, ids []string, all bool, renderNow bool) ([]string, error) {
+// Confirm promotes explicitly named pending_confirmation blocks (by full UUID or
+// unique short prefix) to active status. Bulk --all confirmation is intentionally disabled (CR-007).
+func (e *Engine) Confirm(ctx context.Context, ids []string, renderNow bool) ([]string, error) {
+	if len(ids) == 0 {
+		return nil, errors.New("confirm requires at least one pending block UUID (or unique short prefix)")
+	}
 	st, err := e.LoadState()
 	if err != nil {
 		return nil, err
 	}
 
-	// Collect all pending block IDs so callers can pass either full UUIDs or unique short prefixes.
 	var pendingIDs []string
 	for _, b := range st.Blocks {
 		if b.Status == sshconfig.StatusPendingConfirmation {
@@ -474,9 +557,9 @@ func (e *Engine) Confirm(ctx context.Context, ids []string, all bool, renderNow 
 
 	for _, b := range st.Blocks {
 		cp := b.Clone()
-		if cp.Status == sshconfig.StatusPendingConfirmation && (all || idSet[cp.ID]) {
+		if cp.Status == sshconfig.StatusPendingConfirmation && idSet[cp.ID] {
+			clearValidationError(cp)
 			cp.Status = sshconfig.StatusActive
-			cp.ErrorMessage = ""
 			toPromote = append(toPromote, cp)
 			promotedIDs = append(promotedIDs, cp.ID)
 			continue
@@ -488,9 +571,6 @@ func (e *Engine) Confirm(ctx context.Context, ids []string, all bool, renderNow 
 		return nil, errors.New("no matching pending_confirmation blocks found to confirm")
 	}
 
-	// Insert promoted blocks cleanly:
-	// - If a promoted Host block matches an exact alias already active (external edit), replace it in place.
-	// - Otherwise insert before the first catch-all Host * block so precedence stays intact.
 	for _, p := range toPromote {
 		replaced := false
 		if p.Kind == sshconfig.BlockHost && len(p.Patterns) == 1 && sshconfig.IsExactHostAlias(p.Patterns[0]) {
@@ -523,7 +603,7 @@ func (e *Engine) Confirm(ctx context.Context, ids []string, all bool, renderNow 
 		return promotedIDs, nil
 	}
 
-	ops, err := buildPersistOps(st, blocks, st.TrailingComments, st.LastMain, st.LastReview, nil)
+	ops, err := buildPersistOps(st, blocks, st.TrailingComments, st.LastMain, st.LastPending, st.LastErrors, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -538,8 +618,8 @@ func (e *Engine) Confirm(ctx context.Context, ids []string, all bool, renderNow 
 	return promotedIDs, nil
 }
 
-// Render reconciles any external edits first (so nothing on disk is ever silently lost),
-// validates with OpenSSH, creates a timestamped backup, and atomically renders.
+// Render reconciles any external edits first, validates with OpenSSH, creates a
+// timestamped backup, and atomically renders ~/.ssh/config + staging/error directories.
 func (e *Engine) Render(ctx context.Context) (*SyncSummary, error) {
 	return e.Sync(ctx)
 }
@@ -573,19 +653,23 @@ func (e *Engine) Rollback(ctx context.Context, backupName string, initial bool) 
 			}
 			restored = append(restored, f.Path)
 		}
-		// Remove review file if it exists since initial baseline didn't have one.
-		_ = os.Remove(e.Layout.ReviewConfig)
+		// Clean up managed pending/error staging files since initial baseline predates ssh-manager.
+		clearConfDir(e.Layout.PendingDir)
+		clearConfDir(e.Layout.ErrorsDir)
 
 		ops := []writer.TxOp{{
 			Type:        writer.OpAudit,
 			AuditAction: "rollback_initial",
 			AuditDetail: fmt.Sprintf("restored %d files from immutable initial baseline", len(restored)),
 		}}
-		_ = e.Coord.Commit(ctx, writer.TxBatch{Ops: ops})
+		statePuts := map[string]string{
+			statekv.KeyStagingPendingCount: "0",
+			statekv.KeyStagingErrorCount:   "0",
+		}
+		_ = e.Coord.Commit(ctx, writer.TxBatch{Ops: ops, StatePuts: statePuts})
 		return restored, nil
 	}
 
-	// Find timestamped backup directory.
 	entries, err := os.ReadDir(e.Layout.BackupsDir)
 	if err != nil {
 		return nil, fmt.Errorf("read backups dir: %w", err)
@@ -615,12 +699,20 @@ func (e *Engine) Rollback(ctx context.Context, backupName string, initial bool) 
 	}
 	restored = append(restored, e.Layout.SSHConfig)
 
-	revBackup := filepath.Join(bDir, "ssh-manager-review.conf")
-	if rawRev, rerr := os.ReadFile(revBackup); rerr == nil {
-		if err := atomicWriteFile(e.Layout.ReviewConfig, rawRev, 0o600); err != nil {
-			return nil, err
+	// Restore any backed-up pending/error files if present.
+	for _, pair := range []struct{ src, dst string }{
+		{filepath.Join(bDir, "conf.pending.d"), e.Layout.PendingDir},
+		{filepath.Join(bDir, "conf.errors.d"), e.Layout.ErrorsDir},
+	} {
+		files := readConfDir(pair.src)
+		if len(files) > 0 {
+			if err := syncConfDir(pair.dst, files); err != nil {
+				return nil, err
+			}
+			for name := range files {
+				restored = append(restored, filepath.Join(pair.dst, name))
+			}
 		}
-		restored = append(restored, e.Layout.ReviewConfig)
 	}
 
 	ops := []writer.TxOp{{
@@ -655,20 +747,37 @@ func (e *Engine) renderAndCommit(ctx context.Context, prevState *StoredState, bl
 		}
 	}
 
-	hasReview := len(pending) > 0 || len(quarantined) > 0
-	reviewContent := RenderReviewFile(pending, quarantined)
-	reviewIncludePath := ""
-	if hasReview {
-		reviewIncludePath = e.Layout.ReviewConfig
+	pendingFiles := make(map[string]string, len(pending))
+	pendingHashes := make(map[string]string, len(pending))
+	for _, b := range pending {
+		name := pendingBlockFilename(b.ID)
+		content := RenderPendingBlockFile(b)
+		pendingFiles[name] = content
+		pendingHashes[name] = sshconfig.ContentHash(content)
 	}
-	mainContent := RenderMainConfig(active, trailing, reviewIncludePath)
 
-	// Ground-truth OpenSSH validation BEFORE touching ~/.ssh/config!
-	if err := e.Verifier.VerifyFiles(mainContent, reviewContent, probeHosts); err != nil {
+	errorFiles := make(map[string]string, len(quarantined))
+	errorHashes := make(map[string]string, len(quarantined))
+	for _, b := range quarantined {
+		name := errorBlockFilename(b.ID)
+		content := RenderErrorBlockFile(b)
+		errorFiles[name] = content
+		errorHashes[name] = sshconfig.ContentHash(content)
+	}
+
+	// Only emit `Include <abs>/conf.pending.d/*.conf` when pending blocks exist!
+	// conf.errors.d/ is NEVER included in ~/.ssh/config.
+	pendingIncludeGlob := ""
+	if len(pending) > 0 {
+		pendingIncludeGlob = filepath.Join(e.Layout.PendingDir, "*.conf")
+	}
+	mainContent := RenderMainConfig(active, trailing, pendingIncludeGlob)
+
+	// Ground-truth OpenSSH validation BEFORE touching ~/.ssh/config or conf.pending.d/!
+	if err := e.Verifier.VerifyConfig(mainContent, pendingFiles, probeHosts); err != nil {
 		return fmt.Errorf("aborting render — OpenSSH rejected generated config: %w", err)
 	}
 
-	// Create timestamped backup of current on-disk files.
 	if _, err := e.createTimestampedBackup(); err != nil {
 		return fmt.Errorf("create backup before render: %w", err)
 	}
@@ -676,34 +785,17 @@ func (e *Engine) renderAndCommit(ctx context.Context, prevState *StoredState, bl
 	if err := paths.EnsureSecureDir(e.Layout.SSHDir); err != nil {
 		return err
 	}
-
-	now := time.Now().UTC().Format(time.RFC3339)
-	var reviewSnap *Snapshot
-	if hasReview {
-		if err := atomicWriteFile(e.Layout.ReviewConfig, []byte(reviewContent), 0o600); err != nil {
-			return fmt.Errorf("write review config: %w", err)
-		}
-		reviewSnap = &Snapshot{
-			Path:       e.Layout.ReviewConfig,
-			SHA256:     sshconfig.ContentHash(reviewContent),
-			Content:    reviewContent,
-			RenderedAt: now,
-		}
-	} else {
-		// No pending/quarantined blocks remain; remove stale review file cleanly.
-		_ = os.Remove(e.Layout.ReviewConfig)
-		reviewSnap = &Snapshot{
-			Path:       e.Layout.ReviewConfig,
-			SHA256:     sshconfig.ContentHash(""),
-			Content:    "",
-			RenderedAt: now,
-		}
+	if err := syncConfDir(e.Layout.PendingDir, pendingFiles); err != nil {
+		return fmt.Errorf("sync conf.pending.d: %w", err)
 	}
-
+	if err := syncConfDir(e.Layout.ErrorsDir, errorFiles); err != nil {
+		return fmt.Errorf("sync conf.errors.d: %w", err)
+	}
 	if err := atomicWriteFile(e.Layout.SSHConfig, []byte(mainContent), 0o600); err != nil {
 		return fmt.Errorf("write main ssh config: %w", err)
 	}
 
+	now := time.Now().UTC().Format(time.RFC3339)
 	mainSnap := &Snapshot{
 		Path:       e.Layout.SSHConfig,
 		SHA256:     sshconfig.ContentHash(mainContent),
@@ -711,7 +803,7 @@ func (e *Engine) renderAndCommit(ctx context.Context, prevState *StoredState, bl
 		RenderedAt: now,
 	}
 
-	ops, err := buildPersistOps(prevState, blocks, trailing, mainSnap, reviewSnap, newInitial)
+	ops, err := buildPersistOps(prevState, blocks, trailing, mainSnap, pendingHashes, errorHashes, newInitial)
 	if err != nil {
 		return err
 	}
@@ -720,29 +812,46 @@ func (e *Engine) renderAndCommit(ctx context.Context, prevState *StoredState, bl
 		AuditAction: auditAction,
 		AuditDetail: auditDetail,
 	})
-	return e.Coord.Commit(ctx, writer.TxBatch{Ops: ops})
+	statePuts := map[string]string{
+		statekv.KeyConfigLastRenderedAt: now,
+		statekv.KeyStagingPendingCount:  strconv.Itoa(len(pending)),
+		statekv.KeyStagingErrorCount:    strconv.Itoa(len(quarantined)),
+	}
+	stateDels := []string{
+		statekv.KeyConfigDirtyAt,
+		statekv.KeyConfigDirtyHasCredChanges,
+		statekv.KeyConfigDirtyAffectedIDs,
+	}
+	return e.Coord.Commit(ctx, writer.TxBatch{
+		Ops:          ops,
+		StatePuts:    statePuts,
+		StateDeletes: stateDels,
+	})
 }
 
-func (e *Engine) validateCandidate(cand *sshconfig.Block, existing []*sshconfig.Block, ignoreID string) string {
-	var errMsgs []string
+func (e *Engine) validateCandidate(cand *sshconfig.Block, existing []*sshconfig.Block, ignoreID string) candidateValidation {
+	var (
+		errMsgs []string
+		code    string
+	)
 
 	// 1. Go semantic validation.
 	issues := sshconfig.ValidateBlocks([]*sshconfig.Block{cand}, e.Layout.HomeDir, e.Layout.SSHDir)
 	for _, iss := range issues {
 		if iss.Severity == "error" {
 			errMsgs = append(errMsgs, iss.Message)
+			if code == "" && iss.Code != "" {
+				code = iss.Code
+			}
 		}
 	}
 
-	// 2. Check duplicate exact Host conflict against other pending blocks (allowing edits to
-	// override an active block upon confirmation, while flagging conflicting duplicate pending/active definitions
-	// if they have contradictory errors or duplicate exact aliases already staged).
+	// 2. Check duplicate exact Host conflict against other pending blocks.
 	if cand.Kind == sshconfig.BlockHost {
 		for _, other := range existing {
 			if other.ID == ignoreID || other.Status == sshconfig.StatusQuarantined || other.Kind != sshconfig.BlockHost {
 				continue
 			}
-			// If another pending block already defines the exact same alias, flag conflict!
 			if other.Status == sshconfig.StatusPendingConfirmation {
 				for _, p1 := range cand.Patterns {
 					if !sshconfig.IsExactHostAlias(p1) {
@@ -751,6 +860,9 @@ func (e *Engine) validateCandidate(cand *sshconfig.Block, existing []*sshconfig.
 					for _, p2 := range other.Patterns {
 						if p1 == p2 {
 							errMsgs = append(errMsgs, fmt.Sprintf("conflicting duplicate Host %q already pending confirmation in %s", p1, other.ID))
+							if code == "" {
+								code = "DUPLICATE_PENDING_HOST"
+							}
 						}
 					}
 				}
@@ -759,18 +871,41 @@ func (e *Engine) validateCandidate(cand *sshconfig.Block, existing []*sshconfig.
 	}
 
 	// 3. OpenSSH ground-truth verification.
+	var openSSHOut string
 	if verr := e.Verifier.VerifySingleBlock(cand); verr != nil {
-		errMsgs = append(errMsgs, verr.Error())
+		openSSHOut = verr.Error()
+		errMsgs = append(errMsgs, openSSHOut)
+		if code == "" {
+			code = "OPENSSH_VERIFY_ERROR"
+		}
 	}
 
-	return strings.Join(errMsgs, "; ")
+	return candidateValidation{
+		Code:          code,
+		Message:       strings.Join(errMsgs, "; "),
+		OpenSSHOutput: openSSHOut,
+	}
+}
+
+func applyValidationError(b *sshconfig.Block, cv candidateValidation) {
+	b.Status = sshconfig.StatusQuarantined
+	b.ErrorCode = cv.Code
+	b.ErrorMessage = cv.Message
+	b.OpenSSHOutput = cv.OpenSSHOutput
+	b.Suggestion = cv.Suggestion
+}
+
+func clearValidationError(b *sshconfig.Block) {
+	b.ErrorCode = ""
+	b.ErrorMessage = ""
+	b.OpenSSHOutput = ""
+	b.Suggestion = ""
 }
 
 func (e *Engine) writeInitialBackupFiles(baseline *InitialBaseline) error {
 	if err := paths.EnsureSecureDir(e.Layout.BackupsDir); err != nil {
 		return err
 	}
-	// Immutable: never overwrite if initial backup directory already exists!
 	if _, err := os.Stat(e.Layout.InitialBackup); err == nil {
 		return nil
 	}
@@ -807,9 +942,15 @@ func (e *Engine) createTimestampedBackup() (string, error) {
 			return "", err
 		}
 	}
-	if raw, err := os.ReadFile(e.Layout.ReviewConfig); err == nil {
-		if err := atomicWriteFile(filepath.Join(dir, "ssh-manager-review.conf"), raw, 0o600); err != nil {
-			return "", err
+	for _, pair := range []struct{ src, name string }{
+		{e.Layout.PendingDir, "conf.pending.d"},
+		{e.Layout.ErrorsDir, "conf.errors.d"},
+	} {
+		files := readConfDir(pair.src)
+		if len(files) > 0 {
+			if err := syncConfDir(filepath.Join(dir, pair.name), files); err != nil {
+				return "", err
+			}
 		}
 	}
 	return dir, nil
@@ -850,6 +991,70 @@ func atomicWriteFile(path string, data []byte, mode os.FileMode) error {
 	return nil
 }
 
+func syncConfDir(dir string, files map[string]string) error {
+	if err := paths.EnsureSecureDir(dir); err != nil {
+		return err
+	}
+	// Write/update current files atomically with mode 0600.
+	for name, content := range files {
+		if err := atomicWriteFile(filepath.Join(dir, name), []byte(content), 0o600); err != nil {
+			return err
+		}
+	}
+	// Remove stale *.conf files no longer in the set.
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return err
+	}
+	for _, ent := range entries {
+		if ent.IsDir() || !strings.HasSuffix(ent.Name(), ".conf") {
+			continue
+		}
+		if _, keep := files[ent.Name()]; !keep {
+			_ = os.Remove(filepath.Join(dir, ent.Name()))
+		}
+	}
+	return nil
+}
+
+func readConfDir(dir string) map[string]string {
+	out := make(map[string]string)
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return out
+	}
+	for _, ent := range entries {
+		if ent.IsDir() || !strings.HasSuffix(ent.Name(), ".conf") {
+			continue
+		}
+		if raw, rerr := os.ReadFile(filepath.Join(dir, ent.Name())); rerr == nil {
+			out[ent.Name()] = string(raw)
+		}
+	}
+	return out
+}
+
+func clearConfDir(dir string) {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return
+	}
+	for _, ent := range entries {
+		if !ent.IsDir() && strings.HasSuffix(ent.Name(), ".conf") {
+			_ = os.Remove(filepath.Join(dir, ent.Name()))
+		}
+	}
+}
+
+func sortedKeys(m map[string]string) []string {
+	keys := make([]string, 0, len(m))
+	for k := range m {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	return keys
+}
+
 func readFileString(path string) (string, bool) {
 	b, err := os.ReadFile(path)
 	if err != nil {
@@ -858,12 +1063,12 @@ func readFileString(path string) (string, bool) {
 	return string(b), true
 }
 
-func isManagedReviewInclude(b *sshconfig.Block) bool {
+func isManagedPendingInclude(b *sshconfig.Block) bool {
 	if b.Kind != sshconfig.BlockInclude {
 		return false
 	}
 	for _, p := range b.Patterns {
-		if strings.Contains(p, "ssh-manager-review.conf") {
+		if strings.Contains(p, "conf.pending.d") || strings.Contains(p, "ssh-manager-review.conf") {
 			return true
 		}
 	}

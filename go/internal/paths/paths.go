@@ -16,7 +16,6 @@ type Layout struct {
 	HomeDir        string
 	SSHDir         string
 	SSHConfig      string
-	ReviewConfig   string
 	ManagerDir     string
 	LMDBDir        string
 	StateLMDBDir   string
@@ -53,7 +52,6 @@ func FromSSHDir(homeDir, sshDir string) *Layout {
 		HomeDir:        homeDir,
 		SSHDir:         sshDir,
 		SSHConfig:      filepath.Join(sshDir, "config"),
-		ReviewConfig:   filepath.Join(sshDir, "ssh-manager-review.conf"),
 		ManagerDir:     mgrDir,
 		LMDBDir:        filepath.Join(mgrDir, "vault.lmdb"),
 		StateLMDBDir:   filepath.Join(mgrDir, "state.lmdb"),

@@ -26,10 +26,10 @@ func DefaultVerifier() *OpenSSHVerifier {
 	return &OpenSSHVerifier{SSHBinary: bin}
 }
 
-// VerifyFiles writes mainContent (and optional reviewContent) into an isolated
-// temporary directory and runs `ssh -F <main> -G <probeHost>` to confirm OpenSSH
-// accepts the configuration with zero syntax or semantic errors.
-func (v *OpenSSHVerifier) VerifyFiles(mainContent, reviewContent string, probeHosts []string) error {
+// VerifyConfig writes mainContent and all pendingFiles (<uuid>.conf -> content) into
+// an isolated temporary directory and runs `ssh -F <main> -G <probeHost>` to confirm
+// OpenSSH accepts the complete configuration with zero syntax or semantic errors.
+func (v *OpenSSHVerifier) VerifyConfig(mainContent string, pendingFiles map[string]string, probeHosts []string) error {
 	if v == nil || v.SSHBinary == "" {
 		return nil
 	}
@@ -40,14 +40,20 @@ func (v *OpenSSHVerifier) VerifyFiles(mainContent, reviewContent string, probeHo
 	defer os.RemoveAll(tmpDir)
 	_ = os.Chmod(tmpDir, 0o700)
 
-	reviewTmp := filepath.Join(tmpDir, "ssh-manager-review.conf")
-	if err := os.WriteFile(reviewTmp, []byte(reviewContent), 0o600); err != nil {
-		return fmt.Errorf("write verify review file: %w", err)
+	pendingDirTmp := filepath.Join(tmpDir, "conf.pending.d")
+	if err := os.MkdirAll(pendingDirTmp, 0o700); err != nil {
+		return fmt.Errorf("create verify conf.pending.d: %w", err)
+	}
+	for name, content := range pendingFiles {
+		p := filepath.Join(pendingDirTmp, filepath.Base(name))
+		if err := os.WriteFile(p, []byte(content), 0o600); err != nil {
+			return fmt.Errorf("write verify pending file %s: %w", name, err)
+		}
 	}
 
-	// Rewrite our managed review include line to point at the temporary review file
-	// so OpenSSH validates both files together!
-	testMain := rewriteReviewIncludeForTemp(mainContent, reviewTmp)
+	// Rewrite our managed conf.pending.d/*.conf include to point at the temp pending dir.
+	pendingGlobTmp := filepath.Join(pendingDirTmp, "*.conf")
+	testMain := rewritePendingIncludeForTemp(mainContent, pendingGlobTmp)
 	mainTmp := filepath.Join(tmpDir, "config")
 	if err := os.WriteFile(mainTmp, []byte(testMain), 0o600); err != nil {
 		return fmt.Errorf("write verify main config: %w", err)
@@ -62,7 +68,6 @@ func (v *OpenSSHVerifier) VerifyFiles(mainContent, reviewContent string, probeHo
 		seen[h] = true
 		hosts = append(hosts, h)
 		if len(hosts) >= 16 {
-			// Cap probes to keep renders snappy while still exercising Host blocks.
 			break
 		}
 	}
@@ -81,9 +86,8 @@ func (v *OpenSSHVerifier) VerifyFiles(mainContent, reviewContent string, probeHo
 			if msg == "" {
 				msg = err.Error()
 			}
-			// Replace temp path in stderr with readable filename.
 			msg = strings.ReplaceAll(msg, mainTmp, "~/.ssh/config")
-			msg = strings.ReplaceAll(msg, reviewTmp, "~/.ssh/ssh-manager-review.conf")
+			msg = strings.ReplaceAll(msg, pendingDirTmp, "~/.ssh/ssh-manager/conf.pending.d")
 			return fmt.Errorf("OpenSSH validation failed for host %q: %s", h, msg)
 		}
 	}
@@ -105,16 +109,16 @@ func (v *OpenSSHVerifier) VerifySingleBlock(b *sshconfig.Block) error {
 			}
 		}
 	}
-	return v.VerifyFiles(raw, "", probes)
+	return v.VerifyConfig(raw, nil, probes)
 }
 
-func rewriteReviewIncludeForTemp(mainContent, tempReviewPath string) string {
+func rewritePendingIncludeForTemp(mainContent, tempPendingGlob string) string {
 	lines := strings.Split(mainContent, "\n")
 	for i, line := range lines {
 		trimmed := strings.TrimSpace(line)
 		lower := strings.ToLower(trimmed)
-		if strings.HasPrefix(lower, "include ") && strings.Contains(trimmed, "ssh-manager-review.conf") {
-			lines[i] = fmt.Sprintf("Include %q", tempReviewPath)
+		if strings.HasPrefix(lower, "include ") && strings.Contains(trimmed, "conf.pending.d") {
+			lines[i] = fmt.Sprintf("Include %q", tempPendingGlob)
 		}
 	}
 	return strings.Join(lines, "\n")

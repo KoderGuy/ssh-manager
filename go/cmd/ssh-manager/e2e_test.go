@@ -117,22 +117,31 @@ Host stage-web
 		t.Fatal(err)
 	}
 
-	syncOut, err := runCLI("sync")
+	syncOut, err := runCLI("sync", "--json")
 	if err != nil {
 		t.Fatalf("sync failed: %v\n%s", err, syncOut)
 	}
-	if !strings.Contains(syncOut, "Staged pending confirmation") || !strings.Contains(syncOut, "Quarantined invalid") {
-		t.Fatalf("expected both staged and quarantined messages:\n%s", syncOut)
+	var syncResp struct {
+		OK   bool `json:"ok"`
+		Data struct {
+			NewPending     []string `json:"new_pending"`
+			NewQuarantined []string `json:"new_quarantined"`
+		} `json:"data"`
 	}
+	if err := json.Unmarshal([]byte(syncOut), &syncResp); err != nil || !syncResp.OK || len(syncResp.Data.NewPending) != 1 || len(syncResp.Data.NewQuarantined) != 1 {
+		t.Fatalf("unexpected sync JSON response: err=%v raw=%s", err, syncOut)
+	}
+	devID := syncResp.Data.NewPending[0]
+	badID := syncResp.Data.NewQuarantined[0]
 
-	// Fix quarantined bad-box in review file.
-	revPath := filepath.Join(sshDir, "ssh-manager-review.conf")
-	revBytes, err := os.ReadFile(revPath)
+	// Fix quarantined bad-box in ~/.ssh/ssh-manager/conf.errors.d/<uuid>.conf.
+	errPath := filepath.Join(sshDir, "ssh-manager", "conf.errors.d", badID+".conf")
+	errBytes, err := os.ReadFile(errPath)
 	if err != nil {
-		t.Fatal(err)
+		t.Fatalf("read conf.errors.d/%s.conf: %v", badID, err)
 	}
-	fixedRev := strings.ReplaceAll(string(revBytes), "Port bogus", "Port 2222")
-	if err := os.WriteFile(revPath, []byte(fixedRev), 0o600); err != nil {
+	fixedErr := strings.ReplaceAll(string(errBytes), "Port bogus", "Port 2222")
+	if err := os.WriteFile(errPath, []byte(fixedErr), 0o600); err != nil {
 		t.Fatal(err)
 	}
 
@@ -140,14 +149,19 @@ Host stage-web
 	if err != nil {
 		t.Fatalf("sync 2 failed: %v\n%s", err, sync2Out)
 	}
-	if !strings.Contains(sync2Out, "promoted from quarantine") {
-		t.Fatalf("expected promotion from quarantine:\n%s", sync2Out)
+	if !strings.Contains(sync2Out, "promoted from conf.errors.d") {
+		t.Fatalf("expected promotion from conf.errors.d:\n%s", sync2Out)
 	}
 
-	// Confirm all pending hosts.
-	confOut, err := runCLI("confirm", "--all")
+	// confirm --all MUST be rejected (CR-007 / OBJ-04).
+	if allOut, allErr := runCLI("confirm", "--all"); allErr == nil {
+		t.Fatalf("expected confirm --all to be rejected, but succeeded:\n%s", allOut)
+	}
+
+	// Confirm both pending blocks explicitly using short 8-char UUID prefixes.
+	confOut, err := runCLI("confirm", devID[:8], badID[:8])
 	if err != nil {
-		t.Fatalf("confirm --all failed: %v\n%s", err, confOut)
+		t.Fatalf("confirm by short prefixes failed: %v\n%s", err, confOut)
 	}
 	if !strings.Contains(confOut, "Confirmed 2 block(s)") {
 		t.Fatalf("expected 2 confirmed blocks:\n%s", confOut)

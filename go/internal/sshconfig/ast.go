@@ -53,7 +53,10 @@ type Block struct {
 	SourceFile      string      `json:"source_file,omitempty"`
 	SourceLine      int         `json:"source_line,omitempty"`
 	Status          BlockStatus `json:"status"`
+	ErrorCode       string      `json:"error_code,omitempty"`
 	ErrorMessage    string      `json:"error_message,omitempty"`
+	OpenSSHOutput   string      `json:"openssh_output,omitempty"`
+	Suggestion      string      `json:"suggestion,omitempty"`
 	Tags            []string    `json:"tags,omitempty"`
 }
 
