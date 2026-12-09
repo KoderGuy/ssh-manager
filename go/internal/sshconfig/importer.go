@@ -44,6 +44,10 @@ func ImportRecursive(opts ImportOptions) (*ImportResult, error) {
 	if err != nil {
 		canonSSHDir = opts.SSHDir
 	}
+	canonHomeDir, err := canonicalPath(opts.HomeDir)
+	if err != nil {
+		canonHomeDir = opts.HomeDir
+	}
 
 	res := &ImportResult{}
 	capturedSet := make(map[string]bool)
@@ -80,10 +84,7 @@ func ImportRecursive(opts ImportOptions) (*ImportResult, error) {
 
 		if !capturedSet[absPath] {
 			capturedSet[absPath] = true
-			rel, rerr := filepath.Rel(canonSSHDir, absPath)
-			if rerr != nil || strings.HasPrefix(rel, "..") {
-				rel = filepath.Base(absPath)
-			}
+			rel := uniqueBackupRelPath(canonSSHDir, canonHomeDir, absPath)
 			res.OriginalFiles = append(res.OriginalFiles, CapturedFile{
 				Path:         absPath,
 				RelativePath: rel,
@@ -104,6 +105,7 @@ func ImportRecursive(opts ImportOptions) (*ImportResult, error) {
 		for _, blk := range doc.Blocks {
 			switch blk.Kind {
 			case BlockInclude:
+				var unmatchedPats []string
 				for _, pat := range blk.Patterns {
 					matches, matchedAny, merr := resolveIncludePattern(pat, opts.HomeDir, opts.SSHDir)
 					if merr != nil {
@@ -114,6 +116,7 @@ func ImportRecursive(opts ImportOptions) (*ImportResult, error) {
 							Line:     blk.SourceLine,
 							Message:  fmt.Sprintf("invalid Include pattern %q: %v", pat, merr),
 						})
+						unmatchedPats = append(unmatchedPats, pat)
 						continue
 					}
 					if !matchedAny {
@@ -124,6 +127,7 @@ func ImportRecursive(opts ImportOptions) (*ImportResult, error) {
 							Line:     blk.SourceLine,
 							Message:  fmt.Sprintf("Include pattern %q matched no files", pat),
 						})
+						unmatchedPats = append(unmatchedPats, pat)
 						continue
 					}
 					for _, m := range matches {
@@ -137,6 +141,14 @@ func ImportRecursive(opts ImportOptions) (*ImportResult, error) {
 							})
 						}
 					}
+				}
+				// Preserve unmatched/optional Include directives so external tool or unmounted
+				// includes are never silently dropped on render.
+				if len(unmatchedPats) > 0 {
+					kept := blk.Clone()
+					kept.Patterns = unmatchedPats
+					kept.HeaderRaw = ""
+					res.Blocks = append(res.Blocks, kept)
 				}
 
 			case BlockGlobal:
@@ -166,19 +178,16 @@ func ImportRecursive(opts ImportOptions) (*ImportResult, error) {
 					}
 					expanded.Directives = append(expanded.Directives, d)
 				}
-				// Append the block itself (if it has directives or comments, or even empty Host).
-				if len(expanded.Directives) > 0 || len(condIncludes) == 0 {
-					res.Blocks = append(res.Blocks, expanded)
+				// Evaluate conditional includes: import matched files, and preserve any unmatched
+				// Include directives inside the block so optional/unmounted files aren't dropped.
+				type matchedInclude struct {
+					line  int
+					files []string
 				}
-				// Recursively import conditional includes scoped to this Host/Match header.
-				scopeHdr := &Block{
-					Kind:          blk.Kind,
-					Patterns:      append([]string(nil), blk.Patterns...),
-					HeaderKeyword: blk.HeaderKeyword,
-					HeaderRaw:     blk.HeaderRaw,
-					Status:        StatusActive,
-				}
+				var toVisit []matchedInclude
 				for _, inc := range condIncludes {
+					var unmatched []string
+					var matchedFiles []string
 					for _, pat := range inc.Args {
 						matches, matchedAny, merr := resolveIncludePattern(pat, opts.HomeDir, opts.SSHDir)
 						if merr != nil || !matchedAny {
@@ -189,18 +198,46 @@ func ImportRecursive(opts ImportOptions) (*ImportResult, error) {
 								Line:     inc.LineNum,
 								Message:  fmt.Sprintf("conditional Include %q matched no files", pat),
 							})
+							unmatched = append(unmatched, pat)
 							continue
 						}
-						for _, m := range matches {
-							if err := visit(m, scopeHdr); err != nil {
-								res.Warnings = append(res.Warnings, Issue{
-									Severity: "warning",
-									Code:     "INCLUDE_READ_ERROR",
-									File:     m,
-									Line:     inc.LineNum,
-									Message:  fmt.Sprintf("failed to import conditional include %s: %v", m, err),
-								})
-							}
+						matchedFiles = append(matchedFiles, matches...)
+					}
+					if len(unmatched) > 0 {
+						keptInc := inc
+						keptInc.Args = unmatched
+						if len(unmatched) != len(inc.Args) {
+							keptInc.RawValue = strings.Join(unmatched, " ")
+							keptInc.RawLine = ""
+						}
+						expanded.Directives = append(expanded.Directives, keptInc)
+					}
+					if len(matchedFiles) > 0 {
+						toVisit = append(toVisit, matchedInclude{line: inc.LineNum, files: matchedFiles})
+					}
+				}
+				// Append the block itself (if it has directives or comments, or even empty Host).
+				if len(expanded.Directives) > 0 || len(toVisit) == 0 {
+					res.Blocks = append(res.Blocks, expanded)
+				}
+				// Recursively import matched conditional includes scoped to this Host/Match header.
+				scopeHdr := &Block{
+					Kind:          blk.Kind,
+					Patterns:      append([]string(nil), blk.Patterns...),
+					HeaderKeyword: blk.HeaderKeyword,
+					HeaderRaw:     blk.HeaderRaw,
+					Status:        StatusActive,
+				}
+				for _, item := range toVisit {
+					for _, m := range item.files {
+						if err := visit(m, scopeHdr); err != nil {
+							res.Warnings = append(res.Warnings, Issue{
+								Severity: "warning",
+								Code:     "INCLUDE_READ_ERROR",
+								File:     m,
+								Line:     item.line,
+								Message:  fmt.Sprintf("failed to import conditional include %s: %v", m, err),
+							})
 						}
 					}
 				}
@@ -270,4 +307,19 @@ func canonicalPath(p string) (string, error) {
 		return real, nil
 	}
 	return filepath.Clean(abs), nil
+}
+
+// uniqueBackupRelPath computes a collision-free relative backup path for any
+// captured config file so external includes named "config" (e.g. ~/.orbstack/ssh/config)
+// never overwrite backups/initial/config.
+func uniqueBackupRelPath(canonSSHDir, canonHomeDir, absPath string) string {
+	if rel, err := filepath.Rel(canonSSHDir, absPath); err == nil && !strings.HasPrefix(rel, "..") {
+		return rel
+	}
+	if canonHomeDir != "" {
+		if rel, err := filepath.Rel(canonHomeDir, absPath); err == nil && !strings.HasPrefix(rel, "..") {
+			return filepath.Join("external", "home", rel)
+		}
+	}
+	return filepath.Join("external", "abs", strings.TrimLeft(filepath.Clean(absPath), string(filepath.Separator)))
 }

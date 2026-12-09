@@ -200,6 +200,14 @@ func (a *App) cmdInit(ctx context.Context, req *dispatch.Request) *dispatch.Resp
 		return dispatch.Fail("KEYSTORE_ERROR", err.Error(), nil)
 	}
 	password := req.StringFlag("password", os.Getenv("SSH_MANAGER_KEYCHAIN_PASSWORD"))
+	if password == "" && ks.Backend() == "macos-isolated-keychain" {
+		if _, statErr := os.Lstat(ks.Location()); os.IsNotExist(statErr) {
+			password, err = a.promptNewKeychainPassword(ks.Location())
+			if err != nil {
+				return dispatch.Fail("KEYSTORE_INIT_FAILED", err.Error(), nil)
+			}
+		}
+	}
 	if err := ks.Init(password); err != nil {
 		return dispatch.Fail("KEYSTORE_INIT_FAILED", fmt.Sprintf("initialize isolated keystore (%s): %v", ks.Backend(), err), nil)
 	}
@@ -242,6 +250,14 @@ func (a *App) cmdUnlock(_ context.Context, req *dispatch.Request) *dispatch.Resp
 		return dispatch.Fail("KEYSTORE_ERROR", err.Error(), nil)
 	}
 	password := req.StringFlag("password", os.Getenv("SSH_MANAGER_KEYCHAIN_PASSWORD"))
+	if password == "" && ks.Backend() == "macos-isolated-keychain" {
+		if _, isTTY := isTerminal(a.Stdin); isTTY {
+			password, err = a.promptUnlockKeychainPassword(ks.Location())
+			if err != nil {
+				return dispatch.Fail("UNLOCK_FAILED", err.Error(), nil)
+			}
+		}
+	}
 	if err := ks.Unlock(password); err != nil {
 		return dispatch.Fail("UNLOCK_FAILED", err.Error(), nil)
 	}

@@ -1,0 +1,417 @@
+package main
+
+import (
+	"bytes"
+	"encoding/json"
+	"errors"
+	"flag"
+	"fmt"
+	"os"
+	"strings"
+
+	"github.com/ssh-manager/ssh-manager/internal/codec"
+	"github.com/ssh-manager/ssh-manager/internal/engine"
+	"github.com/ssh-manager/ssh-manager/internal/ipckey"
+	"github.com/ssh-manager/ssh-manager/internal/paths"
+	"github.com/ssh-manager/ssh-manager/internal/store"
+	"github.com/ssh-manager/ssh-manager/internal/writer"
+)
+
+func main() {
+	os.Exit(run(os.Args[1:]))
+}
+
+func usage() {
+	fmt.Fprint(os.Stderr, `ssh-manager-diag — Standalone read-only diagnostics & LMDB inspector (dev/testing only)
+
+Usage:
+  ssh-manager-diag <subcommand> [flags]
+
+Subcommands:
+  db [subdb] [--all] [--keys-only] [--full] [--json]
+      Show LMDB sub-DB counts/sizes and inspect stored records (read-only; redacts identities)
+  snapshots [--full] [--json]
+      Summarize initial_import baseline files and last rendered config snapshots
+  writer [--json]
+      Inspect writer.lock and LMDB _meta/writer ownership state
+  audit [--json]
+      Print the chronological LMDB audit_log entries
+`)
+}
+
+func run(argv []string) int {
+	if len(argv) == 0 || argv[0] == "-h" || argv[0] == "--help" || argv[0] == "help" {
+		usage()
+		return 0
+	}
+
+	layout, err := paths.Resolve()
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "error: %v\n", err)
+		return 1
+	}
+
+	sub := argv[0]
+	rest := argv[1:]
+	switch sub {
+	case "db":
+		return runDB(layout, rest)
+	case "snapshots":
+		return runSnapshots(layout, rest)
+	case "writer":
+		return runWriter(layout, rest)
+	case "audit":
+		return runAudit(layout, rest)
+	default:
+		fmt.Fprintf(os.Stderr, "unknown subcommand %q\n\n", sub)
+		usage()
+		return 2
+	}
+}
+
+func openReadOnly(layout *paths.Layout) (*store.Store, error) {
+	return store.Open(layout.LMDBDir, store.Options{
+		ReadOnly: true,
+		Codec:    codec.PassthroughCodec{},
+	})
+}
+
+func runDB(layout *paths.Layout, argv []string) int {
+	fs := flag.NewFlagSet("db", flag.ContinueOnError)
+	showAll := fs.Bool("all", false, "dump all sub-databases")
+	keysOnly := fs.Bool("keys-only", false, "list keys and sizes without values")
+	full := fs.Bool("full", false, "do not truncate large values")
+	asJSON := fs.Bool("json", false, "output structured JSON")
+	subdbFlag := fs.String("subdb", "", "specific sub-DB to inspect")
+
+	// Allow positional subdb before or after flags.
+	var positional []string
+	var flagArgs []string
+	for i := 0; i < len(argv); i++ {
+		if strings.HasPrefix(argv[i], "-") {
+			flagArgs = append(flagArgs, argv[i])
+			if argv[i] == "--subdb" || argv[i] == "-subdb" {
+				if i+1 < len(argv) {
+					i++
+					flagArgs = append(flagArgs, argv[i])
+				}
+			}
+		} else {
+			positional = append(positional, argv[i])
+		}
+	}
+	if err := fs.Parse(flagArgs); err != nil {
+		return 2
+	}
+
+	selected := *subdbFlag
+	if selected == "" && len(positional) > 0 {
+		selected = positional[0]
+	}
+
+	targetDBs := store.AllSubDBs
+	if selected != "" {
+		found := false
+		for _, db := range store.AllSubDBs {
+			if db == selected {
+				found = true
+				break
+			}
+		}
+		if !found {
+			fmt.Fprintf(os.Stderr, "error: unknown sub-db %q (available: %s)\n", selected, strings.Join(store.AllSubDBs, ", "))
+			return 2
+		}
+		targetDBs = []string{selected}
+	}
+
+	st, err := openReadOnly(layout)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "error opening LMDB read-only: %v\n", err)
+		return 1
+	}
+	defer st.Close()
+
+	type dbEntry struct {
+		Key   string `json:"key"`
+		Bytes int    `json:"bytes"`
+		Value any    `json:"value,omitempty"`
+	}
+	type dbSection struct {
+		Name       string    `json:"name"`
+		Count      int       `json:"count"`
+		TotalBytes int       `json:"total_bytes"`
+		Entries    []dbEntry `json:"entries,omitempty"`
+	}
+
+	var sections []dbSection
+	err = st.View(func(tx *store.ReadTx) error {
+		for _, name := range targetDBs {
+			kvs, lerr := tx.ListPrefix(name, nil)
+			if lerr != nil {
+				return lerr
+			}
+			sec := dbSection{Name: name, Count: len(kvs)}
+			for _, kv := range kvs {
+				sec.TotalBytes += len(kv.Key) + len(kv.Value)
+				ent := dbEntry{Key: string(kv.Key), Bytes: len(kv.Value)}
+				if !*keysOnly && (selected != "" || *showAll) {
+					if name == store.DBIdentities {
+						ent.Value = "<redacted identity record>"
+					} else {
+						var parsed any
+						if json.Unmarshal(kv.Value, &parsed) == nil {
+							ent.Value = parsed
+						} else {
+							ent.Value = string(kv.Value)
+						}
+					}
+				}
+				sec.Entries = append(sec.Entries, ent)
+			}
+			sections = append(sections, sec)
+		}
+		return nil
+	})
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "error reading LMDB: %v\n", err)
+		return 1
+	}
+
+	if *asJSON {
+		enc := json.NewEncoder(os.Stdout)
+		enc.SetEscapeHTML(false)
+		enc.SetIndent("", "  ")
+		_ = enc.Encode(map[string]any{"lmdb_dir": layout.LMDBDir, "sub_dbs": sections})
+		return 0
+	}
+
+	fmt.Printf("LMDB Store: %s (MDB_RDONLY)\n\n", layout.LMDBDir)
+	fmt.Printf("%-20s %8s %10s\n", "SUB-DB", "KEYS", "BYTES")
+	fmt.Println(strings.Repeat("-", 42))
+	for _, sec := range sections {
+		fmt.Printf("%-20s %8d %10d\n", sec.Name, sec.Count, sec.TotalBytes)
+	}
+
+	if selected == "" && !*showAll {
+		fmt.Println("\nInspect a specific sub-DB:")
+		for _, name := range store.AllSubDBs {
+			fmt.Printf("  ssh-manager-diag db %s\n", name)
+		}
+		fmt.Println("  ssh-manager-diag db --all [--keys-only] [--full] [--json]")
+		return 0
+	}
+
+	for _, sec := range sections {
+		fmt.Printf("\n=== %s (%d keys, %d bytes) ===\n", sec.Name, sec.Count, sec.TotalBytes)
+		for _, ent := range sec.Entries {
+			if *keysOnly {
+				fmt.Printf("  %s (%d bytes)\n", ent.Key, ent.Bytes)
+				continue
+			}
+			fmt.Printf("\n[%s] (%d bytes)\n", ent.Key, ent.Bytes)
+			fmt.Print(prettyValue(ent.Value, *full))
+		}
+	}
+	return 0
+}
+
+func runSnapshots(layout *paths.Layout, argv []string) int {
+	fs := flag.NewFlagSet("snapshots", flag.ContinueOnError)
+	full := fs.Bool("full", false, "include full snapshot file contents")
+	asJSON := fs.Bool("json", false, "output structured JSON")
+	if err := fs.Parse(argv); err != nil {
+		return 2
+	}
+
+	st, err := openReadOnly(layout)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "error: %v\n", err)
+		return 1
+	}
+	defer st.Close()
+
+	var (
+		initial *engine.InitialBaseline
+		mainS   *engine.Snapshot
+		revS    *engine.Snapshot
+	)
+	_ = st.View(func(tx *store.ReadTx) error {
+		if raw, err := tx.Get(store.DBConfigSnapshots, []byte("initial_import")); err == nil {
+			var b engine.InitialBaseline
+			if json.Unmarshal(raw, &b) == nil {
+				initial = &b
+			}
+		}
+		if raw, err := tx.Get(store.DBConfigSnapshots, []byte("last_rendered_main")); err == nil {
+			var s engine.Snapshot
+			if json.Unmarshal(raw, &s) == nil {
+				mainS = &s
+			}
+		}
+		if raw, err := tx.Get(store.DBConfigSnapshots, []byte("last_rendered_review")); err == nil {
+			var s engine.Snapshot
+			if json.Unmarshal(raw, &s) == nil {
+				revS = &s
+			}
+		}
+		return nil
+	})
+
+	if *asJSON {
+		out := map[string]any{"initial_import": initial, "last_rendered_main": mainS, "last_rendered_review": revS}
+		enc := json.NewEncoder(os.Stdout)
+		enc.SetEscapeHTML(false)
+		enc.SetIndent("", "  ")
+		_ = enc.Encode(out)
+		return 0
+	}
+
+	fmt.Println("=== Immutable Initial Baseline (config_snapshots/initial_import) ===")
+	if initial == nil {
+		fmt.Println("  (none)")
+	} else {
+		fmt.Printf("  CapturedAt: %s (%d file(s))\n", initial.CapturedAt, len(initial.Files))
+		for _, f := range initial.Files {
+			fmt.Printf("  - rel=%-45s bytes=%-6d sha256=%s... orig=%s\n", f.RelativePath, len(f.Content), shortHash(f.SHA256), f.Path)
+			if *full {
+				fmt.Printf("    --- content ---\n%s\n    ---------------\n", f.Content)
+			}
+		}
+	}
+
+	fmt.Println("\n=== Last Rendered Snapshots ===")
+	for label, snap := range map[string]*engine.Snapshot{"main": mainS, "review": revS} {
+		if snap == nil {
+			fmt.Printf("  %s: (none)\n", label)
+			continue
+		}
+		fmt.Printf("  %s: path=%s bytes=%d sha256=%s... rendered_at=%s\n", label, snap.Path, len(snap.Content), shortHash(snap.SHA256), snap.RenderedAt)
+		if *full && snap.Content != "" {
+			fmt.Printf("    --- content ---\n%s\n    ---------------\n", snap.Content)
+		}
+	}
+	return 0
+}
+
+func runWriter(layout *paths.Layout, argv []string) int {
+	fs := flag.NewFlagSet("writer", flag.ContinueOnError)
+	asJSON := fs.Bool("json", false, "output structured JSON")
+	if err := fs.Parse(argv); err != nil {
+		return 2
+	}
+
+	ks, err := ipckey.DefaultStore(layout)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "error: %v\n", err)
+		return 1
+	}
+	coord, err := writer.NewCoordinator(layout, ks, codec.PassthroughCodec{})
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "error: %v\n", err)
+		return 1
+	}
+	status, err := coord.InspectWriter()
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "error: %v\n", err)
+		return 1
+	}
+	if *asJSON {
+		enc := json.NewEncoder(os.Stdout)
+		enc.SetIndent("", "  ")
+		_ = enc.Encode(status)
+		return 0
+	}
+	fmt.Printf("Keystore: %s (%s)\n", ks.Backend(), ks.Location())
+	fmt.Printf("LockHeld: %v\n", status.LockHeld)
+	if status.Record != nil {
+		fmt.Printf("State:    %s\n", status.Record.State)
+		if status.Record.OwnerID != "" {
+			fmt.Printf("OwnerID:  %s (pid=%d, started=%s)\n", status.Record.OwnerID, status.Record.PID, status.Record.StartedAt)
+			fmt.Printf("KeyItem:  %s (present=%v)\n", status.Record.KeychainItem, status.KeyPresent)
+			fmt.Printf("SockLive: %v\n", status.SocketAlive)
+		}
+	} else {
+		fmt.Println("State:    NO_WRITER (no record)")
+	}
+	if status.Diagnostic != "" {
+		fmt.Printf("Diag:     %s\n", status.Diagnostic)
+	}
+	return 0
+}
+
+func runAudit(layout *paths.Layout, argv []string) int {
+	fs := flag.NewFlagSet("audit", flag.ContinueOnError)
+	asJSON := fs.Bool("json", false, "output structured JSON")
+	if err := fs.Parse(argv); err != nil {
+		return 2
+	}
+
+	st, err := openReadOnly(layout)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			fmt.Println("(LMDB store not initialized)")
+			return 0
+		}
+		fmt.Fprintf(os.Stderr, "error: %v\n", err)
+		return 1
+	}
+	defer st.Close()
+
+	var entries []store.AuditEntry
+	err = st.View(func(tx *store.ReadTx) error {
+		kvs, lerr := tx.ListPrefix(store.DBAuditLog, nil)
+		if lerr != nil {
+			return lerr
+		}
+		for _, kv := range kvs {
+			var e store.AuditEntry
+			if json.Unmarshal(kv.Value, &e) == nil {
+				entries = append(entries, e)
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "error: %v\n", err)
+		return 1
+	}
+
+	if *asJSON {
+		enc := json.NewEncoder(os.Stdout)
+		enc.SetIndent("", "  ")
+		_ = enc.Encode(entries)
+		return 0
+	}
+	if len(entries) == 0 {
+		fmt.Println("(audit_log empty)")
+		return 0
+	}
+	for _, e := range entries {
+		fmt.Printf("%s  %-22s  %s\n", e.Timestamp, e.Action, e.Detail)
+	}
+	return 0
+}
+
+func prettyValue(v any, full bool) string {
+	var buf bytes.Buffer
+	enc := json.NewEncoder(&buf)
+	enc.SetEscapeHTML(false)
+	enc.SetIndent("  ", "  ")
+	if err := enc.Encode(v); err != nil {
+		return fmt.Sprintf("  %v\n", v)
+	}
+	s := "  " + strings.TrimSpace(buf.String()) + "\n"
+	const maxPreview = 1200
+	if !full && len(s) > maxPreview {
+		return s[:maxPreview] + "\n  ... (truncated; pass --full to show complete value)\n"
+	}
+	return s
+}
+
+func shortHash(h string) string {
+	if len(h) > 12 {
+		return h[:12]
+	}
+	return h
+}

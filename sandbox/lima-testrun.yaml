@@ -149,7 +149,8 @@ provision:
       export CGO_CFLAGS="-O2 -g"
       mkdir -p "$GOCACHE" "$GOMODCACHE" "$GOPATH"
       go -C "${REPO_DIR}/go" build -o /usr/local/bin/ssh-manager ./cmd/ssh-manager
-      chmod 0755 /usr/local/bin/ssh-manager
+      go -C "${REPO_DIR}/go" build -o /usr/local/bin/ssh-manager-diag ./cmd/ssh-manager-diag
+      chmod 0755 /usr/local/bin/ssh-manager /usr/local/bin/ssh-manager-diag
       EOF
       chmod 0755 /usr/local/sbin/ssh-manager-build-local
 

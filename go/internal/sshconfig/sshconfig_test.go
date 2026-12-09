@@ -175,3 +175,63 @@ Host dup-box
 		t.Fatalf("expected error on ConflictAbort")
 	}
 }
+
+func TestExternalIncludeBackupPathAndUnmatchedPreservation(t *testing.T) {
+	home := t.TempDir()
+	sshDir := filepath.Join(home, ".ssh")
+	orbDir := filepath.Join(home, ".orbstack", "ssh")
+	if err := os.MkdirAll(sshDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(orbDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	rootCfg := `Include ~/.orbstack/ssh/config
+Include ~/optional/missing.conf
+
+Host *
+    ServerAliveInterval 60
+    Include ~/dev.local/.linode/config
+`
+	orbCfg := `Host orb
+    HostName 127.0.0.1
+    Port 32222
+`
+	if err := os.WriteFile(filepath.Join(sshDir, "config"), []byte(rootCfg), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(orbDir, "config"), []byte(orbCfg), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	res, err := ImportRecursive(ImportOptions{
+		HomeDir:        home,
+		SSHDir:         sshDir,
+		RootConfigPath: filepath.Join(sshDir, "config"),
+	})
+	if err != nil {
+		t.Fatalf("ImportRecursive: %v", err)
+	}
+
+	// Verify both files named "config" got distinct RelativePaths (no collision!).
+	if len(res.OriginalFiles) != 2 {
+		t.Fatalf("expected 2 original files, got %d", len(res.OriginalFiles))
+	}
+	relPaths := map[string]bool{}
+	for _, f := range res.OriginalFiles {
+		relPaths[f.RelativePath] = true
+	}
+	if !relPaths["config"] || !relPaths[filepath.Join("external", "home", ".orbstack", "ssh", "config")] {
+		t.Fatalf("expected unique backup relative paths, got %+v", res.OriginalFiles)
+	}
+
+	// Verify both unmatched Include directives (top-level and conditional) are preserved on render.
+	rendered := RenderBlocks(res.Blocks, res.TrailingComments)
+	if !strings.Contains(rendered, "Include ~/optional/missing.conf") {
+		t.Fatalf("expected unmatched top-level Include preserved in rendered output:\n%s", rendered)
+	}
+	if !strings.Contains(rendered, "Include ~/dev.local/.linode/config") {
+		t.Fatalf("expected unmatched conditional Include preserved in rendered output:\n%s", rendered)
+	}
+}

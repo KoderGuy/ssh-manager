@@ -23,6 +23,7 @@ Commands:
   up                 Create (if needed) and start the Debian 13 OverlayFS sandbox VM
   rebuild            Rebuild /usr/local/bin/ssh-manager inside the VM from host repo
   run <args...>      Run unmodified 'ssh-manager <args...>' inside the sandbox VM
+  diag <args...>     Run standalone 'ssh-manager-diag <args...>' inside the sandbox VM
   ssh-check <host>   Run 'ssh -F ~/.ssh/config -G <host>' inside the sandbox VM
   shell              Open an interactive shell inside the sandbox VM
   diff               Show empty-layer OverlayFS writes in RAM + unified diff vs. host ~/.ssh/config
@@ -86,6 +87,11 @@ cmd_run() {
     exit 2
   fi
   limactl shell "$INSTANCE" -- env SSH_MANAGER_IGNORE_MACOS_OPTS=1 /usr/local/bin/ssh-manager "$@"
+}
+
+cmd_diag() {
+  require_lima
+  limactl shell "$INSTANCE" -- /usr/local/bin/ssh-manager-diag "$@"
 }
 
 cmd_ssh_check() {
@@ -163,6 +169,7 @@ case "$subcmd" in
   up)        cmd_up "$@" ;;
   rebuild)   cmd_rebuild "$@" ;;
   run)       cmd_run "$@" ;;
+  diag)      cmd_diag "$@" ;;
   ssh-check) cmd_ssh_check "$@" ;;
   shell)     cmd_shell "$@" ;;
   diff)      cmd_diff "$@" ;;

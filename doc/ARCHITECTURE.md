@@ -197,13 +197,20 @@ All operations pass through one Go command router:
 
 ---
 
-## 7. True-to-Life Disposable Test-Run Sandbox (`sandbox/`)
+## 7. True-to-Life Disposable Test-Run Sandboxes (`sandbox/`)
 
-To validate `ssh-manager` against a real `~/.ssh/config` (and all its `Include`d files and keys) with **zero parameter variance, zero path conversion, and kernel-enforced host safety**:
+To validate `ssh-manager` against a real `~/.ssh/config` (and all its `Include`d files and keys) with **zero parameter variance, zero path conversion, and kernel-enforced host safety**, we maintain native-OS Lima sandboxes for both platforms:
 
-- Uses **Lima** on **Debian 13** (`sandbox/lima-testrun.yaml` + `sandbox/testrun-lima.sh`, Apple `vz` + `virtiofs` on Apple Silicon).
-- Sets Lima's `user.home` to the **literal host `$HOME` path** (e.g., `/Users/<user>` on macOS, `/home/<user>` on Linux) and overlays the repo at its exact host path—zero symlinks, zero path conversions, zero parameter variance.
+### 7.1 macOS 27 Sandbox (`sandbox/lima-testrun-macos.yaml` + `sandbox/testrun-macos.sh`)
+- Uses **Lima 2.1+ macOS 27** (`template:_images/macos-27`, Apple `vz`) on Apple Silicon.
+- Runs the **exact unmodified `darwin/arm64` `ssh-manager` binary** built on the host, exercising real Apple OpenSSH (`UseKeychain yes`), real `LOCAL_PEERCRED`, and real isolated macOS `~/.ssh/ssh-manager/ssh-manager.keychain-db` via `/usr/bin/security`.
+- Mounts host `$HOME` and the repo strictly **read-only (`writable: false`)** at `/private/tmp/real-home` and `/private/tmp/real-src`.
+- Guest `$HOME` is literally `/Users/<you>`. Guest `~/.ssh` is backed by a **volatile 256 MiB in-RAM APFS disk** seeded from read-only `/private/tmp/real-home/.ssh` (excluding host `ssh-manager/` DB/keychain so each test starts clean, while preserving Lima's SSH `authorized_keys`), with read-only symlinks for external config dirs (`~/.orbstack`, `~/.colima`, `~/.lima`, `~/.rd`). Resettable in ~1s via `./sandbox/testrun-macos.sh reset`, destroyed cleanly via `destroy`.
+
+### 7.2 Debian 13 Linux OverlayFS Sandbox (`sandbox/lima-testrun.yaml` + `sandbox/testrun-lima.sh`)
+- Uses **Lima** on **Debian 13** (`template:_images/debian-13`) for Linux test-runs.
+- Sets Lima's `user.home` to the **literal host `$HOME` path** and overlays the repo at its exact host path—zero symlinks, zero path conversions, zero parameter variance.
 - Mounts host `$HOME` and the repo strictly **read-only (`writable: false`)** at `/mnt/real-home` and `/mnt/real-src`, exposing them solely through **empty in-RAM `tmpfs` OverlayFS layers** (`home-upper`, `src-upper`). Lima's VM SSH key is stored in `/etc/lima-authorized-keys/%u` via `sshd_config.d` so overlaying `$HOME` never breaks `limactl shell` or pollutes `upperdir`.
 - Bind-mounts guest `~/.ssh/ssh-manager` onto an empty native VM `tmpfs` layer so LMDB's writable `mmap`/`flock` avoids `overlayfs` copy-up issues and never sees host production LMDB files.
-- Runs the **exact unmodified `ssh-manager` binary** compiled inside the VM. All writes remain in ephemeral VM RAM, can be inspected via `./sandbox/testrun-lima.sh diff`, reset in ~1s via `reset`, and permanently destroyed via `destroy`. *(Note: inside the Debian Linux VM, macOS Keychain/`Security.framework` is not accessible; `ssh-manager` uses its isolated Linux RAM-backed IPC keystore inside Lima, while macOS Keychain is tested natively via `TestMacOSIsolatedKeychainLifecycle` and—in Phase 2/3—optionally bridged via the `SealService` RPC helper.)*
+- Runs the **exact unmodified `linux` `ssh-manager` binary** compiled inside the VM, inspectable via `./sandbox/testrun-lima.sh diff`, resettable in ~1s via `reset`, and destroyed via `destroy`.
 

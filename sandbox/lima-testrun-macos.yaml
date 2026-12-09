@@ -1,0 +1,175 @@
+# Lima macOS 27 disposable test-run sandbox for ssh-manager (Apple Silicon).
+#
+# Design goals & safety guarantees:
+# - Guest OS: macOS 27 (Darwin arm64 via Apple Virtualization.framework `vz`).
+# - Runs the EXACT unmodified darwin/arm64 `ssh-manager` binary built on the host,
+#   exercising real Apple OpenSSH (`UseKeychain yes`), real `LOCAL_PEERCRED`, and
+#   real isolated macOS `~/.ssh/ssh-manager/ssh-manager.keychain-db` via `/usr/bin/security`.
+# - Host `$HOME` and repo are mounted STRICTLY READ-ONLY (`writable: false`) at
+#   `/tmp/real-home` and `/tmp/real-src`.
+# - Guest `$HOME` is literally `/Users/<you>` (matching macOS host paths 1:1).
+# - Guest `~/.ssh` is backed by a volatile in-RAM APFS disk seeded read-only from
+#   `/tmp/real-home/.ssh` (excluding any host `ssh-manager/` DB/keychain). Every write
+#   stays in volatile VM RAM and disappears cleanly on `reset` or `destroy`.
+# - Common host dotfiles/dirs referenced by `Include` (e.g. ~/.orbstack, ~/.colima)
+#   are read-only symlinked from `/tmp/real-home` into guest `$HOME` at literal paths.
+
+minimumLimaVersion: 2.1.0
+
+base:
+  - template:_images/macos-27
+
+cpus: 4
+memory: "4GiB"
+disk: "60GiB"
+
+# Required by Apple's macOS VM installer.
+video:
+  display: "default"
+
+param:
+  RepoDir: "/Volumes/Dev/ssh-manager"
+  HostHome: "/Users/lima"
+
+user:
+  home: "{{.Param.HostHome}}"
+
+mounts:
+  - location: "~"
+    mountPoint: "/private/tmp/real-home"
+    writable: false
+  - location: "{{.Param.RepoDir}}"
+    mountPoint: "/private/tmp/real-src"
+    writable: false
+
+message: |
+  The macOS guest password (for GUI/sudo) is stored in `~/password` inside the VM.
+  Host $HOME is mounted strictly read-only at /private/tmp/real-home.
+  Guest ~/.ssh is backed by a volatile in-RAM APFS volume (reset via `./sandbox/testrun-macos.sh reset`).
+
+provision:
+  - mode: data
+    path: /usr/local/bin/lima-sudo-askpass.sh
+    permissions: "0755"
+    content: |
+      #!/bin/sh
+      set -eu
+      cat "$HOME/password"
+
+  - mode: data
+    path: /usr/local/bin/ssh-manager-setup-macos-sandbox.sh
+    permissions: "0755"
+    content: |
+      #!/bin/bash
+      set -euo pipefail
+
+      GUEST_HOME="$HOME"
+      TARGET_USER="$(id -un)"
+      TARGET_GROUP="$(id -gn)"
+      SSH_DIR="${GUEST_HOME}/.ssh"
+      AUTH_BACKUP="/var/tmp/lima-testrun-authorized_keys"
+      RAM_DEV_FILE="/var/tmp/ssh-manager-ramdisk.dev"
+      REAL_HOME="/private/tmp/real-home"
+      REAL_SRC="/private/tmp/real-src"
+
+      # 1. Preserve Lima's SSH authorized_keys once before mounting RAM disk over ~/.ssh.
+      if [[ ! -f "$AUTH_BACKUP" && -f "${SSH_DIR}/authorized_keys" ]]; then
+        cp "${SSH_DIR}/authorized_keys" "$AUTH_BACKUP"
+        chmod 0600 "$AUTH_BACKUP"
+      fi
+
+      # 2. Detach any previous RAM disk mounted at ~/.ssh.
+      cd /
+      if mount | grep -q " on ${SSH_DIR} "; then
+        SUDO_ASKPASS=/usr/local/bin/lima-sudo-askpass.sh sudo -A diskutil unmount force "$SSH_DIR" || true
+      fi
+      if [[ -f "$RAM_DEV_FILE" ]]; then
+        OLD_DEV="$(cat "$RAM_DEV_FILE" || true)"
+        if [[ -n "$OLD_DEV" ]]; then
+          hdiutil detach -force "$OLD_DEV" >/dev/null 2>&1 || true
+        fi
+        rm -f "$RAM_DEV_FILE"
+      fi
+
+      # 3. Create a fresh volatile 256 MiB in-RAM APFS volume and mount it directly on ~/.ssh.
+      # 524288 sectors * 512 bytes = 256 MiB.
+      RAW_DEV="$(hdiutil attach -nomount ram://524288 | awk '{print $1}' | tr -d '[:space:]')"
+      echo "$RAW_DEV" > "$RAM_DEV_FILE"
+      diskutil erasevolume APFS "SSHManagerRAM" "$RAW_DEV" >/dev/null
+      # Find the synthesized APFS volume device node for "SSHManagerRAM".
+      VOL_DEV="$(diskutil info "SSHManagerRAM" | awk -F: '/Device Node/{gsub(/^[ \t]+/, "", $2); print $2}')"
+      diskutil unmount force "$VOL_DEV" >/dev/null
+
+      mkdir -p "$SSH_DIR"
+      chmod 0700 "$SSH_DIR"
+      SUDO_ASKPASS=/usr/local/bin/lima-sudo-askpass.sh sudo -A diskutil mount -mountPoint "$SSH_DIR" "$VOL_DEV" >/dev/null
+      SUDO_ASKPASS=/usr/local/bin/lima-sudo-askpass.sh sudo -A chown "${TARGET_USER}:${TARGET_GROUP}" "$SSH_DIR"
+      chmod 0700 "$SSH_DIR"
+
+      # 4. Seed ~/.ssh from strictly read-only /tmp/real-home/.ssh, excluding any host
+      #    ssh-manager/ directory (so LMDB and dedicated keychain start clean) and host authorized_keys.
+      if [[ -d "${REAL_HOME}/.ssh" ]]; then
+        rsync -a \
+          --exclude='ssh-manager' \
+          --exclude='ssh-manager/' \
+          --exclude='authorized_keys' \
+          "${REAL_HOME}/.ssh/" "${SSH_DIR}/"
+      fi
+
+      # Restore Lima's SSH access key so `limactl shell` keeps working seamlessly.
+      if [[ -f "$AUTH_BACKUP" ]]; then
+        cp "$AUTH_BACKUP" "${SSH_DIR}/authorized_keys"
+        chmod 0600 "${SSH_DIR}/authorized_keys"
+      fi
+
+      # Ensure strict OpenSSH permissions on ~/.ssh and ~/.ssh/config.
+      chmod 0700 "$SSH_DIR"
+      if [[ -f "${SSH_DIR}/config" ]]; then
+        chmod 0600 "${SSH_DIR}/config"
+      fi
+
+      # 5. Read-only symlink top-level entries from /private/tmp/real-home into guest $HOME
+      #    (excluding .ssh, Library, and password) so any Include/IdentityFile anywhere under
+      #    $HOME resolves literally while host files remain strictly read-only.
+      if [[ -d "${REAL_HOME}" ]]; then
+        shopt -s dotglob nullglob
+        for entry in "${REAL_HOME}"/*; do
+          base="$(basename "$entry")"
+          case "$base" in
+            .|..|.ssh|Library|password|.Trash) continue ;;
+          esac
+          if [[ ! -e "${GUEST_HOME}/${base}" && ! -L "${GUEST_HOME}/${base}" ]]; then
+            ln -s "$entry" "${GUEST_HOME}/${base}"
+          fi
+        done
+        shopt -u dotglob nullglob
+      fi
+
+      # 6. Install unmodified darwin/arm64 ssh-manager (+ standalone diag tool) from read-only /private/tmp/real-src.
+      if [[ -x "${REAL_SRC}/go/bin/ssh-manager" ]]; then
+        SUDO_ASKPASS=/usr/local/bin/lima-sudo-askpass.sh sudo -A mkdir -p /usr/local/bin
+        SUDO_ASKPASS=/usr/local/bin/lima-sudo-askpass.sh sudo -A cp "${REAL_SRC}/go/bin/ssh-manager" /usr/local/bin/ssh-manager
+        SUDO_ASKPASS=/usr/local/bin/lima-sudo-askpass.sh sudo -A chmod 0755 /usr/local/bin/ssh-manager
+      fi
+      if [[ -x "${REAL_SRC}/go/bin/ssh-manager-diag" ]]; then
+        SUDO_ASKPASS=/usr/local/bin/lima-sudo-askpass.sh sudo -A cp "${REAL_SRC}/go/bin/ssh-manager-diag" /usr/local/bin/ssh-manager-diag
+        SUDO_ASKPASS=/usr/local/bin/lima-sudo-askpass.sh sudo -A chmod 0755 /usr/local/bin/ssh-manager-diag
+      fi
+
+  - mode: user
+    script: |
+      #!/bin/bash
+      set -eux -o pipefail
+      /usr/local/bin/ssh-manager-setup-macos-sandbox.sh
+
+probes:
+  - description: "darwin/arm64 ssh-manager installed and RAM-backed ~/.ssh active"
+    script: |
+      #!/bin/bash
+      set -euo pipefail
+      test -x /usr/local/bin/ssh-manager
+      mount | grep -q " on ${HOME}/.ssh "
+      # Reference HostHome param for Lima validator.
+      test -n "{{.Param.HostHome}}"
+    hint: |
+      Ensure the host binary is built first (`make -C go build`) and check Lima logs.

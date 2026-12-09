@@ -3,5 +3,8 @@ go/bin/
 *.test
 *.out
 
+# Ephemeral terminal session transcripts
+.tmp-session.log
+
 # macOS / editor
 .DS_Store
