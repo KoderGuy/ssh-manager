@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/ssh-manager/ssh-manager/internal/config"
 	"github.com/ssh-manager/ssh-manager/internal/idgen"
 	"github.com/ssh-manager/ssh-manager/internal/ipckey"
 	"github.com/ssh-manager/ssh-manager/internal/paths"
@@ -479,5 +480,123 @@ func TestRealSystemLoadPctReadable(t *testing.T) {
 	}
 	if pct < 0 {
 		t.Fatalf("expected non-negative load pct, got %d", pct)
+	}
+}
+
+func TestKnownHostsSuggestionSuppressionAndBackupRetention(t *testing.T) {
+	eng, layout := setupTestEngine(t)
+
+	// Seed known_hosts with multiple historical ports for mybox.local (3344 is newest at bottom).
+	kh := "[mybox.local]:2200 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOld\n[mybox.local]:3344 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAINew\n"
+	if err := os.WriteFile(filepath.Join(layout.SSHDir, "known_hosts"), []byte(kh), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// Seed config with wildcard shadowing + one broken Port block.
+	cfgText := `Host nas*
+    Port 22
+    User tron
+
+Host nas2
+    HostName nas2.local
+    Port 3344
+
+Host mybox
+    HostName mybox.local
+    Port bogus
+`
+	if err := os.WriteFile(layout.SSHConfig, []byte(cfgText), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// Set tight backup_max_count=3 in tool_config.
+	appCfg, err := eng.LoadConfig()
+	if err != nil {
+		t.Fatal(err)
+	}
+	appCfg.Audit.BackupMaxCount = 3
+	if err := eng.SaveConfig(context.Background(), appCfg, "set backup_max_count=3"); err != nil {
+		t.Fatal(err)
+	}
+
+	imp, err := eng.Import(context.Background(), sshconfig.ConflictKeepFirst, nil, true)
+	if err != nil {
+		t.Fatalf("Import: %v", err)
+	}
+	if imp.QuarantinedBlocks != 1 {
+		t.Fatalf("expected 1 quarantined block (mybox), got %+v", imp)
+	}
+
+	// Verify conf.errors.d/<uuid>.conf contains the known_hosts # SUGGESTION: for port 3344!
+	errFiles := readConfDir(layout.ErrorsDir)
+	if len(errFiles) != 1 {
+		t.Fatalf("expected 1 file in conf.errors.d/, got %d", len(errFiles))
+	}
+	for _, body := range errFiles {
+		if !strings.Contains(body, "# SUGGESTION:") || !strings.Contains(body, "port 3344") {
+			t.Fatalf("expected # SUGGESTION: mentioning port 3344 in conf.errors.d file:\n%s", body)
+		}
+	}
+
+	// Verify per-block warning suppression filters ONLY the suppressed block + code.
+	st, err := eng.LoadState()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var nas2ID string
+	for _, b := range st.Blocks {
+		if len(b.Patterns) == 1 && b.Patterns[0] == "nas2" {
+			nas2ID = b.ID
+		}
+	}
+	rawIssues := sshconfig.ValidateBlocks(st.Blocks, layout.HomeDir, layout.SSHDir)
+	unsuppressed := FilterIssues(rawIssues, config.Defaults())
+	foundWildcard := false
+	for _, iss := range unsuppressed {
+		if iss.Code == "WILDCARD_SHADOWED_DIRECTIVE" && iss.BlockID == nas2ID {
+			foundWildcard = true
+		}
+	}
+	if !foundWildcard {
+		t.Fatalf("expected WILDCARD_SHADOWED_DIRECTIVE on nas2 before suppression: %+v", unsuppressed)
+	}
+
+	supCfg := config.Defaults()
+	supCfg.SuppressWarning(nas2ID, "WILDCARD_SHADOWED_DIRECTIVE")
+	filtered := FilterIssues(rawIssues, supCfg)
+	for _, iss := range filtered {
+		if iss.Code == "WILDCARD_SHADOWED_DIRECTIVE" && iss.BlockID == nas2ID {
+			t.Fatalf("expected WILDCARD_SHADOWED_DIRECTIVE suppressed for %s", nas2ID)
+		}
+	}
+
+	// Run 8 renders -> timestamped backups must be pruned to <= 3 while backups/initial/ stays 100% intact!
+	for i := 0; i < 8; i++ {
+		if _, err := eng.Render(context.Background()); err != nil {
+			t.Fatalf("Render %d: %v", i, err)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	bEntries, err := os.ReadDir(layout.BackupsDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var timestampedCount int
+	hasInitial := false
+	for _, ent := range bEntries {
+		if !ent.IsDir() {
+			continue
+		}
+		if ent.Name() == "initial" {
+			hasInitial = true
+		} else {
+			timestampedCount++
+		}
+	}
+	if !hasInitial {
+		t.Fatal("immutable backups/initial/ was pruned!")
+	}
+	if timestampedCount > 3 {
+		t.Fatalf("expected <= 3 timestamped backups after pruning, found %d", timestampedCount)
 	}
 }

@@ -472,7 +472,7 @@ func (a *App) cmdShow(_ context.Context, req *dispatch.Request) *dispatch.Respon
 		return dispatch.Fail("NOT_FOUND", fmt.Sprintf("no block found matching %q", query), nil)
 	}
 
-	issues := sshconfig.ValidateBlocks(matched, a.Layout.HomeDir, a.Layout.SSHDir)
+	issues := engine.FilterIssues(sshconfig.ValidateBlocks(matched, a.Layout.HomeDir, a.Layout.SSHDir), st.AppConfig)
 	var sb strings.Builder
 	for i, b := range matched {
 		if i > 0 {
@@ -481,6 +481,9 @@ func (a *App) cmdShow(_ context.Context, req *dispatch.Request) *dispatch.Respon
 		sb.WriteString(fmt.Sprintf("ID:     %s\nStatus: %s\nSource: %s:%d\n", b.ID, b.Status, b.SourceFile, b.SourceLine))
 		if b.ErrorMessage != "" {
 			sb.WriteString(fmt.Sprintf("Error:  %s\n", b.ErrorMessage))
+		}
+		if b.Suggestion != "" {
+			sb.WriteString(fmt.Sprintf("# SUGGESTION: %s\n", b.Suggestion))
 		}
 		sb.WriteString("\n" + sshconfig.RenderBlock(b))
 	}
@@ -808,8 +811,36 @@ func (a *App) cmdConfig(ctx context.Context, req *dispatch.Request) *dispatch.Re
 		}
 		return dispatch.OK(cfg, fmt.Sprintf("Imported durable configuration from %s into vault.lmdb/tool_config\n", inPath))
 
+	case "suppress":
+		if len(req.Args) < 3 {
+			return dispatch.Fail("MISSING_ARGUMENT", "usage: ssh-manager config suppress <block-uuid-or-prefix> <WARNING_CODE>", nil)
+		}
+		st, serr := eng.LoadState()
+		if serr != nil {
+			return dispatch.Fail("LOAD_STATE_FAILED", serr.Error(), nil)
+		}
+		var allIDs []string
+		for _, b := range st.Blocks {
+			allIDs = append(allIDs, b.ID)
+		}
+		resolvedID, rerr := idgen.ResolvePrefix(req.Args[1], allIDs)
+		if rerr != nil {
+			return dispatch.Fail("RESOLVE_ID_FAILED", rerr.Error(), nil)
+		}
+		code := strings.ToUpper(strings.TrimSpace(req.Args[2]))
+		cfg, err := eng.LoadConfig()
+		if err != nil {
+			return dispatch.Fail("LOAD_CONFIG_FAILED", err.Error(), nil)
+		}
+		cfg.SuppressWarning(resolvedID, code)
+		if err := eng.SaveConfig(ctx, cfg, fmt.Sprintf("suppress warning %s on %s", code, resolvedID)); err != nil {
+			return dispatch.Fail("SAVE_CONFIG_FAILED", err.Error(), nil)
+		}
+		return dispatch.OK(map[string]any{"block_id": resolvedID, "suppressed_code": code},
+			fmt.Sprintf("Suppressed warning %s for block %s\n", code, resolvedID))
+
 	default:
-		return dispatch.Fail("UNKNOWN_SUBCOMMAND", fmt.Sprintf("unknown config subcommand %q (use get, set, export, or import)", sub), nil)
+		return dispatch.Fail("UNKNOWN_SUBCOMMAND", fmt.Sprintf("unknown config subcommand %q (use get, set, export, import, or suppress)", sub), nil)
 	}
 }
 

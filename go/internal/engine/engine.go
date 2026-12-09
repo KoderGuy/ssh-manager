@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/ssh-manager/ssh-manager/internal/config"
 	"github.com/ssh-manager/ssh-manager/internal/idgen"
 	"github.com/ssh-manager/ssh-manager/internal/paths"
 	"github.com/ssh-manager/ssh-manager/internal/sshconfig"
@@ -153,7 +154,14 @@ func (e *Engine) Import(ctx context.Context, strategy sshconfig.ConflictStrategy
 		Warnings:           append(append([]sshconfig.Issue(nil), impRes.Warnings...), conflictIssues...),
 	}
 
-	allIssues := sshconfig.ValidateBlocks(blocks, e.Layout.HomeDir, e.Layout.SSHDir)
+	var appCfg *config.AppConfig
+	if prevState != nil && prevState.AppConfig != nil {
+		appCfg = prevState.AppConfig
+	} else {
+		appCfg = config.Defaults()
+	}
+
+	allIssues := FilterIssues(sshconfig.ValidateBlocks(blocks, e.Layout.HomeDir, e.Layout.SSHDir), appCfg)
 	blockErrors := make(map[string][]sshconfig.Issue)
 	for _, iss := range allIssues {
 		if iss.Severity == "error" {
@@ -176,16 +184,25 @@ func (e *Engine) Import(ctx context.Context, strategy sshconfig.ConflictStrategy
 		}
 		if errs := blockErrors[b.ID]; len(errs) > 0 {
 			var msgs []string
+			hasPortErr := false
 			for _, iss := range errs {
 				msgs = append(msgs, iss.Message)
 				if b.ErrorCode == "" && iss.Code != "" {
 					b.ErrorCode = iss.Code
+				}
+				if iss.Code == "INVALID_PORT" {
+					hasPortErr = true
 				}
 			}
 			b.Status = sshconfig.StatusQuarantined
 			b.ErrorMessage = strings.Join(msgs, "; ")
 			if verr := e.Verifier.VerifySingleBlock(b); verr != nil {
 				b.OpenSSHOutput = verr.Error()
+			}
+			if hasPortErr && appCfg.Validation.SuggestKnownHostsPorts {
+				if sug := sshconfig.SuggestPortFromKnownHosts(b, e.Layout.HomeDir, e.Layout.SSHDir); sug != nil {
+					b.Suggestion = sug.Format()
+				}
 			}
 			summary.QuarantinedBlocks++
 			continue
@@ -914,11 +931,15 @@ func (e *Engine) validateCandidate(cand *sshconfig.Block, existing []*sshconfig.
 
 	// 1. Go semantic validation.
 	issues := sshconfig.ValidateBlocks([]*sshconfig.Block{cand}, e.Layout.HomeDir, e.Layout.SSHDir)
+	hasPortErr := false
 	for _, iss := range issues {
 		if iss.Severity == "error" {
 			errMsgs = append(errMsgs, iss.Message)
 			if code == "" && iss.Code != "" {
 				code = iss.Code
+			}
+			if iss.Code == "INVALID_PORT" {
+				hasPortErr = true
 			}
 		}
 	}
@@ -957,11 +978,46 @@ func (e *Engine) validateCandidate(cand *sshconfig.Block, existing []*sshconfig.
 		}
 	}
 
+	var suggestion string
+	if hasPortErr {
+		suggestEnabled := true
+		if cfg, cerr := e.LoadConfig(); cerr == nil && cfg != nil {
+			suggestEnabled = cfg.Validation.SuggestKnownHostsPorts
+		}
+		if suggestEnabled {
+			if sug := sshconfig.SuggestPortFromKnownHosts(cand, e.Layout.HomeDir, e.Layout.SSHDir); sug != nil {
+				suggestion = sug.Format()
+			}
+		}
+	}
+
 	return candidateValidation{
 		Code:          code,
 		Message:       strings.Join(errMsgs, "; "),
 		OpenSSHOutput: openSSHOut,
+		Suggestion:    suggestion,
 	}
+}
+
+// FilterIssues applies durable domain/validation settings (warn_wildcard_shadowing toggle
+// and per-block suppressed_warnings) while never suppressing hard errors.
+func FilterIssues(issues []sshconfig.Issue, cfg *config.AppConfig) []sshconfig.Issue {
+	if cfg == nil {
+		return issues
+	}
+	out := make([]sshconfig.Issue, 0, len(issues))
+	for _, iss := range issues {
+		if iss.Severity != "error" {
+			if iss.Code == "WILDCARD_SHADOWED_DIRECTIVE" && !cfg.Validation.WarnWildcardShadowing {
+				continue
+			}
+			if iss.BlockID != "" && cfg.IsWarningSuppressed(iss.BlockID, iss.Code) {
+				continue
+			}
+		}
+		out = append(out, iss)
+	}
+	return out
 }
 
 func applyValidationError(b *sshconfig.Block, cv candidateValidation) {
@@ -1030,7 +1086,42 @@ func (e *Engine) createTimestampedBackup() (string, error) {
 			}
 		}
 	}
+
+	// Prune oldest timestamped backups exceeding domain/audit.backup_max_count,
+	// STRICTLY preserving backups/initial/ forever (CR-012).
+	maxBackups := config.Defaults().Audit.BackupMaxCount
+	if cfg, cerr := e.LoadConfig(); cerr == nil && cfg != nil && cfg.Audit.BackupMaxCount > 0 {
+		maxBackups = cfg.Audit.BackupMaxCount
+	}
+	_ = e.pruneTimestampedBackups(maxBackups)
+
 	return dir, nil
+}
+
+func (e *Engine) pruneTimestampedBackups(maxCount int) error {
+	if maxCount <= 0 {
+		return nil
+	}
+	entries, err := os.ReadDir(e.Layout.BackupsDir)
+	if err != nil {
+		return err
+	}
+	var dirs []string
+	for _, ent := range entries {
+		if !ent.IsDir() || ent.Name() == "initial" {
+			continue
+		}
+		dirs = append(dirs, ent.Name())
+	}
+	if len(dirs) <= maxCount {
+		return nil
+	}
+	sort.Strings(dirs)
+	toRemove := len(dirs) - maxCount
+	for i := 0; i < toRemove; i++ {
+		_ = os.RemoveAll(filepath.Join(e.Layout.BackupsDir, dirs[i]))
+	}
+	return nil
 }
 
 func atomicWriteFile(path string, data []byte, mode os.FileMode) error {

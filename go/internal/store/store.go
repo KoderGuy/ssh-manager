@@ -872,7 +872,9 @@ func (tx *WriteTx) Delete(subDB string, key []byte) error {
 	return err
 }
 
-// AppendAudit records a chronologically-sorted UUIDv7 audit event inside the current write transaction.
+// AppendAudit records a chronologically-sorted UUIDv7 audit event inside the current
+// write transaction and enforces configured FIFO retention bounds (CR-012) so audit_log
+// can never grow unbounded.
 func (tx *WriteTx) AppendAudit(action, detail string, meta map[string]any) error {
 	id, err := idgen.NewTemporalID()
 	if err != nil {
@@ -890,7 +892,71 @@ func (tx *WriteTx) AppendAudit(action, detail string, meta map[string]any) error
 	if err != nil {
 		return err
 	}
-	return tx.Put(DBAuditLog, []byte(id), payload)
+	if err := tx.Put(DBAuditLog, []byte(id), payload); err != nil {
+		return err
+	}
+
+	cfg, cerr := tx.LoadAppConfig()
+	if cerr != nil || cfg == nil {
+		cfg = config.Defaults()
+	}
+	maxAge, aerr := config.ParseDuration(cfg.Audit.MaxAge)
+	if aerr != nil {
+		maxAge = 90 * 24 * time.Hour
+	}
+	_, _ = tx.PruneAuditLog(cfg.Audit.MaxEntries, maxAge, cfg.Audit.MaxBytes, now)
+	return nil
+}
+
+// PruneAuditLog removes oldest UUIDv7 audit_log entries FIFO inside the current write
+// transaction until entry count <= maxEntries, total bytes <= maxBytes, and age <= maxAge.
+func (tx *WriteTx) PruneAuditLog(maxEntries int, maxAge time.Duration, maxBytes int64, now time.Time) (int, error) {
+	kvs, err := tx.ListPrefix(DBAuditLog, nil)
+	if err != nil {
+		return 0, err
+	}
+	if len(kvs) == 0 {
+		return 0, nil
+	}
+
+	totalBytes := int64(0)
+	for _, kv := range kvs {
+		totalBytes += int64(len(kv.Key) + len(kv.Value))
+	}
+
+	pruned := 0
+	remaining := len(kvs)
+	for _, kv := range kvs {
+		// Always retain at least the newest single entry so the current write is preserved.
+		if remaining <= 1 {
+			break
+		}
+		expired := false
+		if maxAge > 0 {
+			var e AuditEntry
+			if json.Unmarshal(kv.Value, &e) == nil && e.Timestamp != "" {
+				if ts, perr := time.Parse(time.RFC3339Nano, e.Timestamp); perr == nil {
+					if now.Sub(ts) > maxAge {
+						expired = true
+					}
+				}
+			}
+		}
+		overCount := maxEntries > 0 && remaining > maxEntries
+		overBytes := maxBytes > 0 && totalBytes > maxBytes
+		if !expired && !overCount && !overBytes {
+			// Because UUIDv7 keys are sorted oldest-first, once count/bytes are within bounds
+			// and the current oldest entry isn't expired, all newer entries are also valid.
+			break
+		}
+		if derr := tx.Delete(DBAuditLog, kv.Key); derr != nil {
+			return pruned, derr
+		}
+		totalBytes -= int64(len(kv.Key) + len(kv.Value))
+		remaining--
+		pruned++
+	}
+	return pruned, nil
 }
 
 // Convenience top-level helpers.

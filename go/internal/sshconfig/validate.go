@@ -338,6 +338,152 @@ func ValidateBlocks(blocks []*Block, homeDir, sshDir string) []Issue {
 		}
 	}
 
+	// Cross-block wildcard shadowing detection (CR-003):
+	// Under OpenSSH's first-match-wins semantics, an earlier wildcard Host block
+	// (e.g., `Host nas*` setting `Port 22`) silently overrides single-value directives
+	// in more specific Host blocks below it (e.g., `Host nas2` setting `Port 3344`).
+	issues = append(issues, detectWildcardShadowing(blocks)...)
+
+	return issues
+}
+
+// MatchesHostPatterns evaluates OpenSSH Host pattern-list matching rules
+// (positive glob match with `*`/`?`, rejected if any `!negated` pattern matches).
+func MatchesHostPatterns(host string, patterns []string) bool {
+	if host == "" || len(patterns) == 0 {
+		return false
+	}
+	matchedPositive := false
+	for _, pat := range patterns {
+		if pat == "" {
+			continue
+		}
+		if strings.HasPrefix(pat, "!") {
+			if matchOpenSSHGlob(pat[1:], host) {
+				return false
+			}
+			continue
+		}
+		if matchOpenSSHGlob(pat, host) {
+			matchedPositive = true
+		}
+	}
+	return matchedPositive
+}
+
+// matchOpenSSHGlob matches s against an OpenSSH pattern containing '*' and '?'.
+func matchOpenSSHGlob(pattern, s string) bool {
+	pi, si := 0, 0
+	starIdx, matchIdx := -1, 0
+	for si < len(s) {
+		if pi < len(pattern) && (pattern[pi] == '?' || pattern[pi] == s[si]) {
+			pi++
+			si++
+		} else if pi < len(pattern) && pattern[pi] == '*' {
+			starIdx = pi
+			matchIdx = si
+			pi++
+		} else if starIdx != -1 {
+			pi = starIdx + 1
+			matchIdx++
+			si = matchIdx
+		} else {
+			return false
+		}
+	}
+	for pi < len(pattern) && pattern[pi] == '*' {
+		pi++
+	}
+	return pi == len(pattern)
+}
+
+func isWildcardHostBlock(b *Block) bool {
+	if b.Kind != BlockHost {
+		return false
+	}
+	for _, p := range b.Patterns {
+		if strings.ContainsAny(p, "*?") {
+			return true
+		}
+	}
+	return false
+}
+
+func detectWildcardShadowing(blocks []*Block) []Issue {
+	type earlierDirective struct {
+		block *Block
+		dir   Directive
+	}
+	var earlierWildcards []*Block
+	var issues []Issue
+
+	for _, b := range blocks {
+		if b.Status == StatusQuarantined || b.Kind != BlockHost {
+			continue
+		}
+
+		// Collect first active occurrence of each single-value directive in b.
+		laterDirs := make(map[string]Directive)
+		for _, d := range b.Directives {
+			if d.IsBlank || d.IsComment || d.CanonicalKey == "" || multiValueDirectives[d.CanonicalKey] {
+				continue
+			}
+			if _, exists := laterDirs[d.CanonicalKey]; !exists {
+				laterDirs[d.CanonicalKey] = d
+			}
+		}
+
+		// For every exact Host alias in b, check if any earlier wildcard block matches it
+		// and already defines any of b's single-value directives.
+		for _, pat := range b.Patterns {
+			if !IsExactHostAlias(pat) {
+				continue
+			}
+			shadowedBy := make(map[string]earlierDirective)
+			for _, w := range earlierWildcards {
+				if !MatchesHostPatterns(pat, w.Patterns) {
+					continue
+				}
+				for _, wd := range w.Directives {
+					if wd.IsBlank || wd.IsComment || wd.CanonicalKey == "" || multiValueDirectives[wd.CanonicalKey] {
+						continue
+					}
+					if _, already := shadowedBy[wd.CanonicalKey]; !already {
+						shadowedBy[wd.CanonicalKey] = earlierDirective{block: w, dir: wd}
+					}
+				}
+			}
+
+			for _, d := range b.Directives {
+				if d.IsBlank || d.IsComment || d.CanonicalKey == "" || multiValueDirectives[d.CanonicalKey] {
+					continue
+				}
+				// Only check the first occurrence of each directive in b.
+				if first, ok := laterDirs[d.CanonicalKey]; !ok || first.LineNum != d.LineNum || first.RawLine != d.RawLine {
+					continue
+				}
+				if ed, shadowed := shadowedBy[d.CanonicalKey]; shadowed {
+					issues = append(issues, Issue{
+						Severity:    "warning",
+						Code:        "WILDCARD_SHADOWED_DIRECTIVE",
+						BlockID:     b.ID,
+						HostPattern: pat,
+						File:        b.SourceFile,
+						Line:        d.LineNum,
+						Message: fmt.Sprintf("%s %q (block %s, line %d) is shadowed by earlier wildcard %s (block %s, line %d) setting %s %q",
+							d.Keyword, strings.TrimSpace(d.RawValue), b.ID, d.LineNum,
+							ed.block.DisplayName(), ed.block.ID, ed.dir.LineNum,
+							ed.dir.Keyword, strings.TrimSpace(ed.dir.RawValue)),
+					})
+				}
+			}
+		}
+
+		if isWildcardHostBlock(b) {
+			earlierWildcards = append(earlierWildcards, b)
+		}
+	}
+
 	return issues
 }
 

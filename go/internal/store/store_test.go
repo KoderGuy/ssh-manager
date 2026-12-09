@@ -377,3 +377,76 @@ func TestConcurrentGoroutineReadersAndReaderCheck(t *testing.T) {
 		t.Fatalf("ReaderCheck failed: %v", err)
 	}
 }
+
+func TestAuditLogFIFORetentionPruning(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "vault-prune.lmdb")
+	s, err := Open(dir, Options{})
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer s.Close()
+
+	// Configure tight retention caps in tool_config (max_entries=12, max_bytes=4096).
+	cfg, err := s.LoadAppConfig()
+	if err != nil {
+		t.Fatalf("LoadAppConfig: %v", err)
+	}
+	cfg.Audit.MaxEntries = 12
+	cfg.Audit.MaxBytes = 4096
+	doms, err := cfg.MarshalDomains()
+	if err != nil {
+		t.Fatalf("MarshalDomains: %v", err)
+	}
+	if err := s.Put(DBToolConfig, []byte("domain/audit"), doms["domain/audit"]); err != nil {
+		t.Fatalf("Put domain/audit: %v", err)
+	}
+
+	// Write 30 audit entries -> oldest entries must be pruned FIFO so count <= 12 and bytes <= 4096.
+	for i := 0; i < 30; i++ {
+		if err := s.Update(func(tx *WriteTx) error {
+			return tx.AppendAudit(fmt.Sprintf("act_%02d", i), strings.Repeat("d", 80), nil)
+		}); err != nil {
+			t.Fatalf("AppendAudit %d: %v", i, err)
+		}
+		time.Sleep(time.Millisecond)
+	}
+
+	kvs, err := s.ListPrefix(DBAuditLog, nil)
+	if err != nil {
+		t.Fatalf("ListPrefix audit_log: %v", err)
+	}
+	if len(kvs) > 12 || len(kvs) == 0 {
+		t.Fatalf("expected 1..12 retained audit entries, got %d", len(kvs))
+	}
+	var totalBytes int64
+	for _, kv := range kvs {
+		totalBytes += int64(len(kv.Key) + len(kv.Value))
+	}
+	if totalBytes > 4096 {
+		t.Fatalf("expected total audit bytes <= 4096, got %d", totalBytes)
+	}
+	// Newest entry (act_29) MUST survive; oldest (act_00) MUST be pruned.
+	lastVal := string(kvs[len(kvs)-1].Value)
+	firstVal := string(kvs[0].Value)
+	if !strings.Contains(lastVal, "act_29") {
+		t.Fatalf("expected newest audit entry act_29 preserved, got %s", lastVal)
+	}
+	if strings.Contains(firstVal, "act_00") {
+		t.Fatalf("expected oldest audit entry act_00 pruned, still found %s", firstVal)
+	}
+
+	// Verify max_age pruning explicitly.
+	future := time.Now().UTC().Add(200 * 24 * time.Hour)
+	if err := s.Update(func(tx *WriteTx) error {
+		pruned, perr := tx.PruneAuditLog(100, 90*24*time.Hour, 10<<20, future)
+		if perr != nil {
+			return perr
+		}
+		if pruned == 0 {
+			return errors.New("expected max_age pruning to delete aged entries")
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("max_age prune: %v", err)
+	}
+}
